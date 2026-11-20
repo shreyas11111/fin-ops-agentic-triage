@@ -1,0 +1,35 @@
+# Architecture and decisions
+
+## The constraint that shapes everything
+
+**No money moves unless deterministic rules allow it, a policy section supports it, and the amount is within the auto-resolution limit.** Everything else goes to a person. The model can make the system faster; it can't make it less safe.
+
+Secondary constraints: data stays inside the AWS account (models via Amazon Bedrock), and every decision is reconstructable afterwards from the trace.
+
+## Flow
+
+1. **Intake (LLM):** classify the exception into one of five categories, with a confidence score.
+2. **Validate (code):** run the rule checks for that category and compute the allowed actions. If the classification doesn't match the structured fields, checks fail.
+3. **Retrieve (code):** fetch the relevant policy sections.
+4. **Resolve (LLM):** propose one allowed action, with a rationale and citations.
+5. **Gate (code):** auto-resolve only if confidence is high enough, the checks passed, the action is allowed, a real policy section is cited, and the amount is within the limit.
+6. **Act or escalate:** record the action idempotently, or queue the case with full context for an analyst.
+
+## Decisions and the alternatives considered
+
+| Decision | Alternatives | Why this one |
+| --- | --- | --- |
+| LangGraph state graph | A single agent loop; AWS Step Functions | A regulated workflow needs a fixed, inspectable path. A free agent loop can't guarantee one. Step Functions works too, but keeping the graph in the same codebase as the steps keeps it testable locally. |
+| Two narrow agents (intake, resolution) | One general agent | Smaller prompts are easier to evaluate, and each role can be tested and improved independently. |
+| Strands Agents on Bedrock | LangChain agents; Bedrock Agents | Lightweight model and tool abstraction, native to Bedrock, deploys cleanly to AgentCore Runtime. |
+| Deterministic retrieval before the resolution step | Letting the agent call a search tool | The same query for the same category gives the same sections: auditable and testable. |
+| Allowed actions computed by rules | Letting the model choose freely and validating afterwards | The model sees only legal options, which reduces both errors and the blast radius of prompt injection. |
+| Mock provider for CI | Running evals only against the real model | CI stays fast, free and deterministic. Real-model evals run separately before release. |
+| Idempotency key per transaction and action | Relying on upstream deduplication | Retries happen at every layer, so safety has to be local. |
+
+## What I'd change at scale
+
+- Persistent transaction history with an index on account, payee and amount for duplicate detection.
+- A queue in front of the pipeline (for example SQS) with a dead-letter queue and replay.
+- Per-category automation switches, so a category can be turned off without a deploy.
+- Production sampling: a share of auto-resolved cases goes to human review each week, and confirmed misses are added to the golden set.
