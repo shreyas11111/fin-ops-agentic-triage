@@ -10,6 +10,8 @@ pip install -r requirements.txt && uvicorn app.api:app --reload
 
 Endpoints: `GET /health`, `POST /v1/triage` with `{"transaction": {...}}`, `GET /v1/escalations`, `GET /v1/metrics`.
 
+Input is rejected with a 422 when: `amount` (or `instructed_amount`, `settled_amount`) is not a finite number, `created_at` is not ISO 8601 with a timezone offset (`2026-11-02T10:00:00Z`), or `related_txn_ids` is not a list. Timestamps are stored normalised to UTC.
+
 ## Configuration
 
 | Variable | Default | Meaning |
@@ -39,6 +41,8 @@ Use `app/agentcore_entry.py` as the entry point and follow the current AgentCore
 | `model_throttled` events in the logs | Bedrock quota for the model | Each call retries up to 4 times with jittered backoff, then escalates. Lower concurrency, or request a quota increase |
 | `model_output_repair` events | The model's first reply failed validation | Expected occasionally. If frequent, compare models with `--compare` and look at the error text in the event |
 | Errors like `AccessDeniedException` | Model access not enabled, or wrong model or region | Enable the model in the Bedrock console; some models need an inference-profile ID (for example `us.` prefix) instead of the base model ID |
+| Findings start with `red flag:` | A fraud or risk signal outside the claimed category | Working as designed: the case needs a person. If it fires on legitimate traffic, change `rules.red_flags` with a golden case, never by loosening the gate |
+| Errors starting `validate:` | A rule raised, usually on bad history data | The case escalated safely. Fix the data or the rule, and add a golden case |
 | Duplicate checks never confirm | History not loaded | Confirm originals are observed before duplicates arrive |
 
 ## Changing behavior safely

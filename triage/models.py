@@ -5,7 +5,9 @@ that fails validation is treated as "escalate", never as "auto-resolve".
 """
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
@@ -44,14 +46,45 @@ def _require(d: dict, key: str) -> Any:
     return d[key]
 
 
+def _finite_float(value: Any, key: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{key} must be a number") from exc
+    # float() accepts "nan" and "inf". NaN makes every comparison false, so
+    # `amount > limit` would be False and a NaN amount would pass the limit check.
+    if not math.isfinite(number):
+        raise ValidationError(f"{key} must be a finite number")
+    return number
+
+
 def _optional_float(d: dict, key: str) -> float | None:
     value = d.get(key)
     if value is None:
         return None
+    return _finite_float(value, key)
+
+
+def _utc_timestamp(value: Any, key: str) -> str:
+    """ISO 8601 with an explicit offset, normalised to UTC. Naive timestamps are rejected
+    because comparing them with aware ones raises, and guessing their zone could make a
+    duplicate look inside (or outside) its time window."""
     try:
-        return float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValidationError(f"{key} must be a number") from exc
+        ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValidationError(f"{key} must be an ISO 8601 timestamp") from exc
+    if ts.tzinfo is None:
+        raise ValidationError(f"{key} must include a timezone offset, for example Z")
+    return ts.astimezone(timezone.utc).isoformat()
+
+
+def _txn_ids(value: Any) -> tuple[str, ...]:
+    if value in (None, ""):
+        return ()
+    # A bare string is iterable, so tuple("D-100") would silently become ('D', '-', ...).
+    if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) and v for v in value):
+        raise ValidationError("related_txn_ids must be a list of transaction IDs")
+    return tuple(value)
 
 
 @dataclass(frozen=True)
@@ -75,10 +108,7 @@ class Transaction:
         txn_type = str(_require(d, "txn_type")).upper()
         if txn_type not in TXN_TYPES:
             raise ValidationError(f"unknown txn_type: {txn_type}")
-        try:
-            amount = float(_require(d, "amount"))
-        except (TypeError, ValueError) as exc:
-            raise ValidationError("amount must be a number") from exc
+        amount = _finite_float(_require(d, "amount"), "amount")
         if amount <= 0:
             raise ValidationError("amount must be positive")
         currency = str(_require(d, "currency")).upper()
@@ -92,12 +122,12 @@ class Transaction:
             currency=currency,
             payee_name=str(d.get("payee_name", "")).strip(),
             account_holder_name=str(d.get("account_holder_name", "")).strip(),
-            created_at=str(_require(d, "created_at")),
+            created_at=_utc_timestamp(_require(d, "created_at"), "created_at"),
             exception_note=str(d.get("exception_note", "")),
             ach_return_code=(str(d["ach_return_code"]).upper() if d.get("ach_return_code") else None),
             instructed_amount=_optional_float(d, "instructed_amount"),
             settled_amount=_optional_float(d, "settled_amount"),
-            related_txn_ids=tuple(d.get("related_txn_ids", []) or ()),
+            related_txn_ids=_txn_ids(d.get("related_txn_ids")),
         )
 
     def to_dict(self) -> dict:

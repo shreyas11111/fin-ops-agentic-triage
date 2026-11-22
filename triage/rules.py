@@ -58,7 +58,10 @@ def check(txn: Transaction, category: Category, history: dict[str, Transaction])
                 allowed.add(Action.CANCEL_DUPLICATE)
 
     elif category == Category.ACH_RETURN:
-        if not txn.ach_return_code:
+        if txn.txn_type != "ACH_DEPOSIT":
+            passed = False
+            findings.append(f"claimed ACH return, but txn_type is {txn.txn_type}, not ACH_DEPOSIT")
+        elif not txn.ach_return_code:
             passed = False
             findings.append("claimed ACH return, but no return code present")
         elif txn.ach_return_code in config.RETRYABLE_ACH_CODES:
@@ -68,7 +71,10 @@ def check(txn: Transaction, category: Category, history: dict[str, Transaction])
             findings.append(f"return code {txn.ach_return_code} is not retryable; needs review")
 
     elif category == Category.AMOUNT_MISMATCH:
-        if txn.instructed_amount is None or txn.settled_amount is None:
+        if txn.txn_type != "SETTLEMENT":
+            passed = False
+            findings.append(f"claimed amount mismatch, but txn_type is {txn.txn_type}, not SETTLEMENT")
+        elif txn.instructed_amount is None or txn.settled_amount is None:
             passed = False
             findings.append("claimed amount mismatch, but instructed or settled amount is missing")
         else:
@@ -100,8 +106,34 @@ def check(txn: Transaction, category: Category, history: dict[str, Transaction])
         passed = False
         findings.append("category unknown; no automated path")
 
-    if txn.amount > config.AUTO_LIMIT_USD:
+    flags = red_flags(txn, category)
+    findings.extend(flags)
+    # "Not within the limit" rather than "above the limit", so a NaN amount can't slip through.
+    if not txn.amount <= config.AUTO_LIMIT_USD:
         findings.append(f"amount ${txn.amount:,.2f} exceeds the auto-resolution limit")
+    if flags or not txn.amount <= config.AUTO_LIMIT_USD:
         allowed = {Action.ESCALATE}
 
     return CheckResult(passed=passed, findings=tuple(findings), allowed_actions=frozenset(allowed))
+
+
+def red_flags(txn: Transaction, category: Category) -> list[str]:
+    """Risk signals checked whatever the claimed category.
+
+    The category comes from the model, and it selects which branch of check() runs.
+    Without this, a transfer to a third party that also carries R01 could be labelled
+    ACH_RETURN and auto-retried, and the name-mismatch review would never happen.
+    Any flag here removes every automated action.
+    """
+    flags = []
+    # Disbursements pay third parties by design; for every other type a payee that
+    # isn't the account holder is a fraud signal.
+    if category != Category.NAME_MISMATCH and txn.txn_type != "DISBURSEMENT" \
+            and _norm(txn.payee_name) != _norm(txn.account_holder_name):
+        flags.append("red flag: payee differs from account holder; fraud review required")
+    if category != Category.LARGE_WITHDRAWAL and txn.txn_type == "WITHDRAWAL" \
+            and not txn.amount < config.LARGE_WITHDRAWAL_THRESHOLD_USD:
+        flags.append("red flag: withdrawal at or above the large-withdrawal threshold")
+    if category != Category.ACH_RETURN and txn.ach_return_code:
+        flags.append(f"red flag: ACH return code {txn.ach_return_code} present but not triaged as an ACH return")
+    return flags

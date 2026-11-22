@@ -2,6 +2,22 @@
 
 Where the code met a real SDK and reality differed from what was assumed, or where a choice needed recording. Newest first.
 
+## 2026-11-22: Safety fixes found in the kickoff review
+
+Three bugs, each reproduced before the fix and covered by tests that fail on the old code:
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| An amount of `"nan"` auto-resolved | `float("nan")` passes `amount <= 0`, and every comparison with NaN is false, so `amount > AUTO_LIMIT_USD` was false in both the rules and the gate | Reject non-finite numbers when the input is read in (`models._finite_float`). Limit checks are now written `not amount <= limit`, so NaN fails toward escalation even if it gets past input checks |
+| A third-party transfer carrying R01 auto-retried | The model's category picked which rule branch ran, so a case labelled `ACH_RETURN` never had its name mismatch checked | `rules.red_flags` runs for every category and removes all automated actions. The ACH and amount-mismatch branches also check `txn_type` now |
+| A bad or naive `created_at` crashed the pipeline (500) | Timestamps weren't checked when the input was read in, and the validate step wasn't wrapped | Require ISO 8601 with an offset and normalise to UTC. The validate step now turns any exception into failed checks plus an `errors` entry |
+
+Also fixed: a string `related_txn_ids` was split into characters; it's now rejected.
+
+Rejected alternative for the red flags: making the mock or prompt "better" at picking the category. That would fix the demo, not the system. With a real model the category is never guaranteed, so the check has to live in code.
+
+Naive timestamps are rejected rather than assumed to be UTC. Guessing the zone could move a duplicate inside or outside its 24-hour window, and a 422 tells the upstream system to fix its feed.
+
 ## 2026-11-22: Phase 1, strands-agents 1.65.0 and botocore
 
 Checked against the installed source (`strands/agent/agent.py`, `strands/agent/agent_result.py`, `strands/event_loop/_retry.py`, `strands/models/bedrock.py`, `strands/telemetry/metrics.py`).

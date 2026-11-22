@@ -9,7 +9,7 @@ Secondary constraints: data stays inside the AWS account (models via Amazon Bedr
 ## Flow
 
 1. **Intake (LLM):** classify the exception into one of five categories, with a confidence score.
-2. **Validate (code):** run the rule checks for that category and compute the allowed actions. If the classification doesn't match the structured fields, checks fail.
+2. **Validate (code):** run the rule checks for that category and compute the allowed actions. If the classification doesn't match the structured fields, checks fail. Red flags are then checked whatever the category: a payee who isn't the account holder (except on disbursements), a withdrawal at the review threshold, or an ACH return code on a case not triaged as an ACH return. Any red flag removes every automated action, so a wrong category from the model can't skip a fraud check. If a rule can't be evaluated at all, the checks fail and the case escalates.
 3. **Retrieve (code):** fetch the relevant policy sections.
 4. **Resolve (LLM):** propose one allowed action, with a rationale and citations.
 5. **Gate (code):** auto-resolve only if confidence is high enough, the checks passed, the action is allowed, a real policy section is cited, and the amount is within the limit.
@@ -27,6 +27,7 @@ Any exception during a model step (invalid output after one repair, throttling a
 | Deterministic retrieval before the resolution step | Letting the agent call a search tool | The same query for the same category gives the same sections: auditable and testable. |
 | Allowed actions computed by rules | Letting the model choose freely and validating afterwards | The model sees only legal options, which reduces both errors and the blast radius of prompt injection. |
 | Mock provider for CI | Running evals only against the real model | CI stays fast, free and deterministic. Real-model evals run separately before release. |
+| Red flags checked independently of the claimed category | Trusting the category to pick every relevant check | The category comes from the model. Letting it choose which checks run would let a misclassification, or a prompt injection, skip the fraud review. |
 | Our own throttle retry (exponential backoff, full jitter); SDK and botocore retries off | Strands' built-in `ModelRetryStrategy`; botocore's retry modes | Stacked retry layers multiply attempts (4 × 6 × 3 is plausible). One owner, in our code, is bounded, unit-tested and logs each throttle. Strands' default has no jitter and waits up to 240 s. |
 | One repair turn that shows the model its validation error | No repair; repeated retries until valid | Most invalid outputs are a fixable slip (a fence, an invented citation). One repair recovers those cheaply; a second failure means something is really wrong, and a human should look. |
 | Idempotency key per transaction and action | Relying on upstream deduplication | Retries happen at every layer, so safety has to be local. |

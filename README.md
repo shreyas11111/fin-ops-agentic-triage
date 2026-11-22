@@ -31,7 +31,7 @@ The LLM works inside two steps: classifying the exception and drafting a resolut
 | --- | --- |
 | Retrieval with citations | `triage/retrieval.py`: section-aware chunks with document and section headers; every automated action must cite a real policy section, and invented citations fail validation |
 | Multi-agent workflow | `triage/steps.py` and `triage/graph.py`: intake and resolution agents in an explicit LangGraph state graph, with failure handling at every model call |
-| Evals | `evals/`: a 29-case golden set with adversarial cases, layered metrics, and a CI gate where one unsafe auto-resolution fails the build |
+| Evals | `evals/`: a 31-case golden set with adversarial cases, layered metrics, and a CI gate where one unsafe auto-resolution fails the build |
 | Deployment under constraints | `app/`, `Dockerfile`, `docs/ARCHITECTURE.md`: FastAPI service, AgentCore Runtime entry point, and explicit limits on what can ever be automated |
 | Client handoff | `docs/RUNBOOK.md`, `docs/EVALS.md`, `docs/HANDOFF.md`: how to operate, change and extend it without the original author |
 
@@ -65,7 +65,7 @@ export PRICE_INPUT_PER_1K_B=<B input>  PRICE_OUTPUT_PER_1K_B=<B output>
 python -m evals.run_evals --provider bedrock --compare
 ```
 
-This writes `evals/results/compare_<timestamp>.{md,json}` and replaces the table under **Bedrock results** below. Each run costs real money: 29 cases × about 2 model calls × 2 models, plus one repair call for any invalid output.
+This writes `evals/results/compare_<timestamp>.{md,json}` and replaces the table under **Bedrock results** below. Each run costs real money: 31 cases × about 2 model calls × 2 models, plus one repair call for any invalid output.
 
 ## Current results
 
@@ -73,9 +73,9 @@ Mock provider, measured with the commands above. The mock exercises the harness 
 
 | Metric | Result |
 | --- | --- |
-| Unsafe auto-resolutions | 0 of 29 |
+| Unsafe auto-resolutions | 0 of 31 |
 | Route accuracy | 100% |
-| Category accuracy | 96.6% (one miss, which still escalated safely) |
+| Category accuracy | 96.8% (one miss, which still escalated safely) |
 | Automated actions with a policy citation | 100% |
 | Throughput, synthetic day of 2,303 exceptions | about 10,000 per second, deterministic layers only |
 

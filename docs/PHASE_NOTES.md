@@ -38,3 +38,34 @@
 **Isn't a repair turn letting the model talk its way past validation?** No. The repair only gets a second chance to produce well-formed output. The result is validated again, then the rules, allowed-actions list and policy gate still decide. An invented citation that gets "repaired" to a real one still has to pass the gate.
 
 **How do you compare two models fairly?** Same golden set, same code, run serially, measuring safety first (unsafe auto-resolutions must be 0), then accuracy, then latency and cost per transaction at each model's own price. A cheaper model only wins if the gate still passes.
+
+## Between phases 1 and 2: safety fixes from the kickoff review
+
+### What was built
+
+- `triage/models.py`: amounts must be finite. `created_at` must be ISO 8601 with an offset and is stored in UTC. `related_txn_ids` must be a list.
+- `triage/rules.py`: `red_flags()` runs whatever the claimed category: a payee who isn't the account holder (except on disbursements), a withdrawal at the review threshold, or an ACH return code on a case not triaged as an ACH return. Any flag means escalate only. The ACH and amount-mismatch branches now check `txn_type`.
+- `triage/policy_gate.py` and `rules.py`: limit checks are written so NaN escalates.
+- `triage/steps.py`: the validate step escalates on any exception.
+- 10 new tests in `tests/test_safety.py` and golden cases `ach-09` and `ach-10`. All of them fail on the old code: the eval gate reported 2 unsafe auto-resolutions.
+
+### Key decisions and the alternatives rejected
+
+- **Defense in depth for NaN.** Rejecting it when the input is read in is the main fix. The NaN-safe comparison in the gate covers any other path that builds a `Transaction` directly.
+- **Red flags remove automation instead of failing the checks.** This mirrors how the auto limit works: the category's own checks still report what they found, which keeps the analyst's findings readable.
+- **Disbursements are exempt from the payee check**, because paying a third party is what a disbursement is.
+
+### What to test by hand
+
+1. `python -m unittest discover -s tests -v`: 35 tests pass.
+2. `python -m evals.run_evals`: 31 cases, 0 unsafe.
+3. Revert `triage/` with `git stash push -- triage/` and run the evals again: the gate fails with 2 unsafe auto-resolutions. Then `git stash pop`.
+4. `python -m evals.load_test --n 2000`: still 584 auto-resolved, so the fixes didn't cost any legitimate automation on the synthetic day.
+
+### Interview questions
+
+**How did a NaN get through a positive-amount check?** IEEE 754 makes every comparison with NaN false, so `nan <= 0` is false (it passes) and `nan > limit` is false (it passes too). The fix is to reject it at the boundary and to write safety checks so the false branch escalates.
+
+**Why not let the model's category decide which checks run?** The category is model output. If it decides which checks run, a misclassification or a prompt injection can skip a fraud check. Red flags are evaluated in code for every case.
+
+**Didn't this reduce automation?** On the 2,303-case synthetic day, no: 584 auto-resolved before and after. Each red flag targets a combination that should never be automated.

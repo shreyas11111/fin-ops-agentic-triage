@@ -34,7 +34,8 @@ class CompareTests(unittest.TestCase):
             code = run_evals.compare("mock", THRESHOLDS, out, readme)
             self.assertEqual(code, 0)
             self.assertEqual(len(list(out.glob("compare_*.json"))), 1)
-            self.assertIn("| Unsafe auto-resolutions | 0 of 29 | 0 of 29 |", readme.read_text())
+            n = len(json.loads((Path(run_evals.__file__).parent / "golden_set.json").read_text())["cases"])
+            self.assertIn(f"| Unsafe auto-resolutions | 0 of {n} | 0 of {n} |", readme.read_text())
 
     def test_the_real_readme_has_the_markers(self):
         text = run_evals.README.read_text()

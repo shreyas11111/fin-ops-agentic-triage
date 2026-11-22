@@ -18,7 +18,8 @@ def decide(txn: Transaction, classification: Classification, checks: CheckResult
         reasons.append(f"proposed action {proposal.action.value} is not permitted by the rules")
     if proposal.action != Action.ESCALATE and not proposal.citations:
         reasons.append("no policy citation supporting the proposed action")
-    if txn.amount > config.AUTO_LIMIT_USD:
+    # Written as "not within the limit" so a NaN amount (every comparison false) escalates.
+    if not txn.amount <= config.AUTO_LIMIT_USD:
         reasons.append("amount above auto-resolution limit")
 
     if reasons:

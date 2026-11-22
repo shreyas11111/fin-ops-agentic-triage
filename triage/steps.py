@@ -51,10 +51,16 @@ def intake(state: dict, deps: Deps) -> dict:
 
 
 def validate(state: dict, deps: Deps) -> dict:
+    errors = []
     with timed(state["trace"], "validate") as t:
-        checks = rules.check(state["txn"], state["classification"].category, state["history"])
+        try:
+            checks = rules.check(state["txn"], state["classification"].category, state["history"])
+        except Exception as exc:  # noqa: BLE001
+            # A rule that can't be evaluated is a missing check, and missing checks escalate.
+            checks = CheckResult(False, (f"rule checks could not run: {exc}",), frozenset({Action.ESCALATE}))
+            errors = [f"validate: {exc}"]
         t["passed"] = checks.passed
-    return {"checks": checks}
+    return {"checks": checks, "errors": state["errors"] + errors}
 
 
 def retrieve(state: dict, deps: Deps) -> dict:
