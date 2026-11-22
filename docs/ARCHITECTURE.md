@@ -13,6 +13,8 @@ Secondary constraints: data stays inside the AWS account (models via Amazon Bedr
 3. **Retrieve (code):** fetch the relevant policy sections.
 4. **Resolve (LLM):** propose one allowed action, with a rationale and citations.
 5. **Gate (code):** auto-resolve only if confidence is high enough, the checks passed, the action is allowed, a real policy section is cited, and the amount is within the limit.
+Any exception during a model step (invalid output after one repair, throttling after the retries, access denied) produces an `errors` entry and a safe default: `UNKNOWN` for intake, `ESCALATE` for resolution.
+
 6. **Act or escalate:** record the action idempotently, or queue the case with full context for an analyst.
 
 ## Decisions and the alternatives considered
@@ -25,6 +27,8 @@ Secondary constraints: data stays inside the AWS account (models via Amazon Bedr
 | Deterministic retrieval before the resolution step | Letting the agent call a search tool | The same query for the same category gives the same sections: auditable and testable. |
 | Allowed actions computed by rules | Letting the model choose freely and validating afterwards | The model sees only legal options, which reduces both errors and the blast radius of prompt injection. |
 | Mock provider for CI | Running evals only against the real model | CI stays fast, free and deterministic. Real-model evals run separately before release. |
+| Our own throttle retry (exponential backoff, full jitter); SDK and botocore retries off | Strands' built-in `ModelRetryStrategy`; botocore's retry modes | Stacked retry layers multiply attempts (4 × 6 × 3 is plausible). One owner, in our code, is bounded, unit-tested and logs each throttle. Strands' default has no jitter and waits up to 240 s. |
+| One repair turn that shows the model its validation error | No repair; repeated retries until valid | Most invalid outputs are a fixable slip (a fence, an invented citation). One repair recovers those cheaply; a second failure means something is really wrong, and a human should look. |
 | Idempotency key per transaction and action | Relying on upstream deduplication | Retries happen at every layer, so safety has to be local. |
 
 ## What I'd change at scale

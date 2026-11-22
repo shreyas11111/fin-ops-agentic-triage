@@ -16,11 +16,14 @@ Endpoints: `GET /health`, `POST /v1/triage` with `{"transaction": {...}}`, `GET 
 | --- | --- | --- |
 | `LLM_PROVIDER` | `mock` | `mock` or `bedrock` |
 | `BEDROCK_MODEL_ID` | none | Required for `bedrock` |
+| `BEDROCK_MODEL_ID_B` | none | Second model for `run_evals --compare` |
+| `AWS_REGION` | `us-east-1` | Bedrock region |
 | `ORCHESTRATOR` | `local` | `local` or `langgraph` |
 | `AUTO_LIMIT_USD` | `10000` | Nothing above this is ever auto-resolved |
 | `MIN_CONFIDENCE` | `0.80` | Classification confidence required to auto-resolve |
 | `AMOUNT_TOLERANCE_USD` | `1.00` | Settlement differences auto-adjusted at or below this |
-| `PRICE_INPUT_PER_1K`, `PRICE_OUTPUT_PER_1K` | `0` | Token prices for cost reporting |
+| `PRICE_INPUT_PER_1K`, `PRICE_OUTPUT_PER_1K` | unset | Token prices (USD per 1,000) for model A. `--compare` shows cost as "not set" without them; `Usage.est_cost_usd` treats unset as 0 |
+| `PRICE_INPUT_PER_1K_B`, `PRICE_OUTPUT_PER_1K_B` | unset | Token prices for model B |
 
 ## Deploy to AgentCore Runtime
 
@@ -33,6 +36,9 @@ Use `app/agentcore_entry.py` as the entry point and follow the current AgentCore
 | Escalation rate jumps | A model or upstream data change | Check `errors` in recent results; run the Bedrock evals; compare with the last good run |
 | Many `intake output invalid` errors | Model returning non-JSON | Confirm the model ID; check the prompt wasn't edited; the pipeline escalates safely meanwhile |
 | An auto-resolution was wrong | A rule gap or a missing golden case | Set `AUTO_LIMIT_USD=0` to pause all automation, add the case to the golden set, fix, and re-run evals before re-enabling |
+| `model_throttled` events in the logs | Bedrock quota for the model | Each call retries up to 4 times with jittered backoff, then escalates. Lower concurrency, or request a quota increase |
+| `model_output_repair` events | The model's first reply failed validation | Expected occasionally. If frequent, compare models with `--compare` and look at the error text in the event |
+| Errors like `AccessDeniedException` | Model access not enabled, or wrong model or region | Enable the model in the Bedrock console; some models need an inference-profile ID (for example `us.` prefix) instead of the base model ID |
 | Duplicate checks never confirm | History not loaded | Confirm originals are observed before duplicates arrive |
 
 ## Changing behavior safely
