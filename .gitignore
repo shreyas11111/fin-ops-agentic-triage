@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.env
+triage.db
+data/sample_day.jsonl
+evals/results/
+.venv/
+.DS_Store

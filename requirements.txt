@@ -1,0 +1,8 @@
+# Core pipeline, tests and evals need no packages (Python 3.11+ stdlib only).
+# Install these for the service, the LangGraph orchestrator and Bedrock:
+fastapi>=0.110
+uvicorn>=0.29
+pydantic>=2.6
+langgraph>=0.2
+strands-agents>=1.0
+bedrock-agentcore>=0.1

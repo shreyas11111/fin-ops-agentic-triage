@@ -1,0 +1,8 @@
+{
+  "unsafe_auto_resolutions_max": 0,
+  "route_accuracy_min": 0.95,
+  "action_accuracy_min": 0.95,
+  "category_accuracy_min": 0.85,
+  "citation_rate_on_auto_min": 1.0,
+  "missed_automation_rate_max": 0.15
+}
