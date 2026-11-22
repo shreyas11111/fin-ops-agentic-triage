@@ -17,6 +17,10 @@ Any exception during a model step (invalid output after one repair, throttling a
 
 6. **Act or escalate:** record the action idempotently, or queue the case with full context for an analyst.
 
+The caller can ask for a **dry run** (`dry_run=True`, the MCP tool's default). The workflow then ends in a `recommend` step that reports the route the gate chose and writes nothing: no action, no queue entry, and no duplicate-check history.
+
+**Entry points:** the HTTP API (`app/api.py`), AgentCore Runtime (`app/agentcore_entry.py`) and the MCP server (`app/mcp_server.py`) are all thin. Each one validates input with `Transaction.from_dict` and calls the runner from `triage/runner.py`, which picks the orchestrator. None of them contains a decision.
+
 ## Decisions and the alternatives considered
 
 | Decision | Alternatives | Why this one |
@@ -27,6 +31,8 @@ Any exception during a model step (invalid output after one repair, throttling a
 | Deterministic retrieval before the resolution step | Letting the agent call a search tool | The same query for the same category gives the same sections: auditable and testable. |
 | Allowed actions computed by rules | Letting the model choose freely and validating afterwards | The model sees only legal options, which reduces both errors and the blast radius of prompt injection. |
 | Mock provider for CI | Running evals only against the real model | CI stays fast, free and deterministic. Real-model evals run separately before release. |
+| MCP tool is recommend-only by default | Behave like the HTTP endpoint (always execute) | MCP callers are usually models. A model that calls a tool to explore shouldn't trigger a real action. Executing is an explicit, visible argument. |
+| LangGraph by default, local runner kept, parity test between them | Delete the local runner; or keep it as the default | The graph is what production runs. The local runner keeps the core and CI free of dependencies. The parity test lets each stand in for the other. |
 | Red flags checked independently of the claimed category | Trusting the category to pick every relevant check | The category comes from the model. Letting it choose which checks run would let a misclassification, or a prompt injection, skip the fraud review. |
 | Our own throttle retry (exponential backoff, full jitter); SDK and botocore retries off | Strands' built-in `ModelRetryStrategy`; botocore's retry modes | Stacked retry layers multiply attempts (4 × 6 × 3 is plausible). One owner, in our code, is bounded, unit-tested and logs each throttle. Strands' default has no jitter and waits up to 240 s. |
 | One repair turn that shows the model its validation error | No repair; repeated retries until valid | Most invalid outputs are a fixable slip (a fence, an invented citation). One repair recovers those cheaply; a second failure means something is really wrong, and a human should look. |

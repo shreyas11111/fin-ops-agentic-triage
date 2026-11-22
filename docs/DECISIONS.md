@@ -2,6 +2,21 @@
 
 Where the code met a real SDK and reality differed from what was assumed, or where a choice needed recording. Newest first.
 
+## 2026-11-22: Phase 2, langgraph 1.2.24 and mcp 2.3.0
+
+| Assumed | Reality in the installed version | Change |
+| --- | --- | --- |
+| The MCP server would use `from mcp.server.fastmcp import FastMCP` | mcp 2.x renamed it `mcp.server.mcpserver.MCPServer`. The old module still exists, but only to raise an error pointing at the migration guide | Use `MCPServer`. Requirements pin `mcp>=2.3,<3`, and the MCP tests skip unless mcp 2.x is installed. The local Anaconda Python had mcp 1.27, which is how this showed up |
+| A tool error needs a custom result | `mcp.server.mcpserver.exceptions.ToolError` raised in a tool comes back as `CallToolResult(is_error=True)` with the message | Raise `ToolError` for invalid input |
+| Testing the server needs a subprocess | `mcp.Client(server)` connects in-process; `Client(StdioServerParameters(...))` launches it over stdio | Unit tests use in-process; the stdio path was smoke-tested by hand |
+| `ToolAnnotations` lives in `mcp.types` | Confirmed, with snake_case fields (`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`) | None |
+| `graph.py` matched LangGraph's API | Confirmed for 1.2.24: `StateGraph(schema)`, `add_node`, `add_edge`, `add_conditional_edges(source, path, path_map)`, `compile()`, `invoke(input)`. The graph and the local runner already matched on every golden case | Added the `recommend` node, and pinned `langgraph>=1.2,<2` |
+
+Other decisions:
+- **No silent fallback.** If `ORCHESTRATOR=langgraph` and langgraph is missing, startup fails. Before this phase, the API defaulted to the local runner, so a deployment could run a different orchestrator than the one tested without anyone noticing.
+- **Dry run lives in the workflow, not in a fake store.** A store that ignores writes would still record duplicate-check history and would hide the mode from the trace. A `recommend` step is explicit, shows up in the trace, and is covered by the parity test.
+- **The second CI job imports the optional packages before testing**, because a skipped parity test looks exactly like a passing one.
+
 ## 2026-11-22: Safety fixes found in the kickoff review
 
 Three bugs, each reproduced before the fix and covered by tests that fail on the old code:

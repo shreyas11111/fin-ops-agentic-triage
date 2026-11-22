@@ -33,6 +33,7 @@ The LLM works inside two steps: classifying the exception and drafting a resolut
 | Multi-agent workflow | `triage/steps.py` and `triage/graph.py`: intake and resolution agents in an explicit LangGraph state graph, with failure handling at every model call |
 | Evals | `evals/`: a 31-case golden set with adversarial cases, layered metrics, and a CI gate where one unsafe auto-resolution fails the build |
 | Deployment under constraints | `app/`, `Dockerfile`, `docs/ARCHITECTURE.md`: FastAPI service, AgentCore Runtime entry point, and explicit limits on what can ever be automated |
+| Tools for other agents (MCP) | `app/mcp_server.py`: the pipeline as two MCP tools; recommend-only unless the caller asks to execute |
 | Client handoff | `docs/RUNBOOK.md`, `docs/EVALS.md`, `docs/HANDOFF.md`: how to operate, change and extend it without the original author |
 
 ## Quickstart
@@ -53,7 +54,7 @@ pip install -r requirements.txt
 export AWS_REGION=us-east-1
 export BEDROCK_MODEL_ID=<model or inference-profile ID you have access to>
 python -m evals.run_evals --provider bedrock
-LLM_PROVIDER=bedrock ORCHESTRATOR=langgraph uvicorn app.api:app
+LLM_PROVIDER=bedrock uvicorn app.api:app        # LangGraph orchestrator by default
 ```
 
 To compare two models side by side, set a second model and each model's token prices (per 1,000 tokens, from the Bedrock pricing page for your region). Cost shows as "not set" rather than $0 if prices are missing.
@@ -66,6 +67,39 @@ python -m evals.run_evals --provider bedrock --compare
 ```
 
 This writes `evals/results/compare_<timestamp>.{md,json}` and replaces the table under **Bedrock results** below. Each run costs real money: 31 cases × about 2 model calls × 2 models, plus one repair call for any invalid output.
+
+## Use it from an MCP client
+
+`app/mcp_server.py` exposes the pipeline to any MCP client (Claude Desktop, Claude Code, the MCP Inspector) over stdio. It needs the packages from `requirements.txt` (mcp 2.x).
+
+| Tool | What it does |
+| --- | --- |
+| `triage_transaction(transaction, execute=false)` | Runs the full pipeline. By default it's a **dry run**: it returns the classification, findings, citations and the route the gate *would* take, and writes nothing. Pass `execute=true` to act (idempotently) or queue for an analyst. The policy gate decides either way. |
+| `list_escalations(limit=20)` | Open escalations, newest first (read-only). |
+
+Claude Code, from the repo root (uses the mock provider, so no AWS needed):
+
+```bash
+claude mcp add fin-ops-triage -e LLM_PROVIDER=mock -e PYTHONPATH="$PWD" -- "$PWD/.venv/bin/python" -m app.mcp_server
+```
+
+Claude Desktop: add this to `claude_desktop_config.json`, with absolute paths. `PYTHONPATH` lets `-m app.mcp_server` resolve whatever directory the client starts in:
+
+```json
+{
+  "mcpServers": {
+    "fin-ops-triage": {
+      "command": "/absolute/path/to/fin-ops-agentic-triage/.venv/bin/python",
+      "args": ["-m", "app.mcp_server"],
+      "env": {"LLM_PROVIDER": "mock", "PYTHONPATH": "/absolute/path/to/fin-ops-agentic-triage"}
+    }
+  }
+}
+```
+
+Then ask, for example: "Triage this ACH return: txn_id T-1, account A-1, ACH_DEPOSIT, $500 USD, payee and holder Jane Doe, created 2026-11-02T10:00:00Z, return code R01." The client should report an `AUTO_RESOLVE` recommendation with `executed: false`.
+
+Set `LLM_PROVIDER=bedrock` plus the Bedrock variables to use real models. The database defaults to `triage.db` in the repo root; override it with `TRIAGE_DB`.
 
 ## Current results
 

@@ -69,3 +69,38 @@
 **Why not let the model's category decide which checks run?** The category is model output. If it decides which checks run, a misclassification or a prompt injection can skip a fraud check. Red flags are evaluated in code for every case.
 
 **Didn't this reduce automation?** On the 2,303-case synthetic day, no: 584 auto-resolved before and after. Each red flag targets a combination that should never be automated.
+
+## Phase 2: orchestration and MCP tools
+
+### What was built
+
+- `triage/runner.py`: `make_runner()` chooses the orchestrator once for the API, AgentCore and MCP. LangGraph is the default. `ORCHESTRATOR=local` uses the sequential runner. A missing langgraph fails at startup instead of falling back.
+- **Dry run.** `pipeline.run(txn, dry_run=True)` and `run_with_graph(..., dry_run=True)` end in a new `recommend` step that writes nothing. The trace records what would have happened (`"would": "act"`).
+- `tests/test_parity.py`: for all 31 golden cases, executing and dry-run, the graph and the local runner produce identical results: decision, errors, citations, idempotency key, step-by-step trace and store contents. Skipped without langgraph.
+- `app/mcp_server.py`: an MCP server (mcp 2.x `MCPServer`, stdio) with `triage_transaction(transaction, execute=false)` and `list_escalations(limit=20)`. Invalid input returns a tool error.
+- `tests/test_mcp_server.py`: 5 tests through a real in-process MCP client. Skipped unless mcp 2.x is installed.
+- CI: a second job installs `requirements.txt`, checks that the optional packages import, and runs the full suite. The first job stays dependency-free.
+
+### Key decisions and the alternatives rejected
+
+- **The MCP tool is recommend-only by default.** Alternative: behave like `POST /v1/triage` and always execute. Rejected because the typical MCP caller is a model, and exploring shouldn't move money. `execute=true` is explicit and shows up in the tool call. The gate still decides either way.
+- **Dry run as a workflow step**, not a store that swallows writes. A swallowing store would still seed duplicate-check history and would hide the mode from the trace.
+- **No silent fallback to the local runner.** Previously the API defaulted to `local`, so production might never have run the graph.
+- **Keep the local runner.** It keeps CI and the evals free of dependencies, and the parity test lets it stand in for the graph.
+- **Version-gated MCP tests.** The machine's Anaconda Python has mcp 1.27, where the server import fails. Skipping on "mcp importable" alone would have errored there.
+
+### What to test by hand
+
+1. `python -m unittest discover -s tests -v`. In the venv, 44 tests run with none skipped. Without optional packages, 7 are skipped.
+2. `python -m evals.run_evals`: the gate passes (unchanged).
+3. `uvicorn app.api:app` and `POST /v1/triage`: the response `trace` ends in `act` or `escalate` and comes from the graph.
+4. `claude mcp add` (README command), then ask Claude Code to triage the R01 example. Expect `mode: recommend`, `route: AUTO_RESOLVE`, `executed: false`. Ask again with execute, then `list_escalations` after an R03.
+5. Uninstall langgraph in a scratch venv and start the API: it should refuse to start, and `ORCHESTRATOR=local` should work.
+
+### Interview questions
+
+**Why keep two orchestrators?** The graph is what production runs. The local runner keeps the core and CI dependency-free, so a safety test can never be skipped because a package is missing. The parity test makes them interchangeable: if they ever diverge, CI fails.
+
+**An MCP client is a model. How do you stop it acting on its own?** Three layers. The tool defaults to a dry run. Executing needs an explicit `execute=true` that shows up in the client's tool-call log. And even then the model only supplies the input: rules, allowed actions and the policy gate decide, exactly as for the HTTP API.
+
+**What did you have to change because of the SDK version?** mcp 2.0 renamed `FastMCP` to `MCPServer`. Code written from older tutorials fails on import. I verified the API against the installed source, pinned `mcp>=2.3,<3`, and version-gated the tests after the machine's mcp 1.x Python surfaced the problem.

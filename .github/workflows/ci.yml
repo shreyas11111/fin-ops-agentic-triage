@@ -1,6 +1,7 @@
 name: ci
 on: [push, pull_request]
 jobs:
+  # The stdlib-only core: no pip install on purpose, so a dependency can never creep into it.
   test-and-eval:
     runs-on: ubuntu-latest
     steps:
@@ -18,3 +19,22 @@ jobs:
         with:
           name: eval-report
           path: evals/results/
+
+  # The optional orchestrator and MCP server: parity with the local runner, and the MCP tools.
+  # No AWS credentials here; every test uses the mock provider.
+  orchestration-and-mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install optional dependencies
+        run: pip install -r requirements.txt
+      # The parity and MCP tests skip when their packages are missing. Here that would hide
+      # a broken install behind a green build, so fail first if they can't be imported.
+      - name: Optional packages import
+        run: python -c "import langgraph.graph, mcp.server.mcpserver, strands, fastapi"
+      - name: Full test suite, including parity and MCP tests
+        run: python -m unittest discover -s tests -v
