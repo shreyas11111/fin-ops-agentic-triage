@@ -10,14 +10,16 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
-from typing import Protocol
+import time
+from typing import Any, Callable, Protocol
 
 from . import config, prompts
-from .models import Category, Transaction
+from .models import Category, Classification, Proposal, Transaction
 from .retrieval import Chunk
 from .rules import AUTO_ACTION_FOR
-from .telemetry import Usage
+from .telemetry import Usage, emit
 
 
 class LLMProvider(Protocol):
@@ -77,49 +79,122 @@ class StrandsBedrockProvider:
 
     Requires: pip install strands-agents, AWS credentials, and BEDROCK_MODEL_ID set
     to a model you have access to in your region.
+
+    Two kinds of retry live here, and only here, so they are visible and testable:
+    - throttling: exponential backoff with full jitter, up to max_attempts calls;
+    - invalid output: exactly one repair turn that shows the model its validation error.
+    Strands' and botocore's own retries are switched off so attempts never multiply.
     """
 
     name = "bedrock"
 
-    def __init__(self, model_id: str | None = None, region: str | None = None):
+    def __init__(self, model_id: str | None = None, region: str | None = None, *,
+                 agent_factory: Callable[..., Any] | None = None,
+                 throttle_errors: tuple[type[BaseException], ...] = (),
+                 max_attempts: int = 4, base_delay_s: float = 1.0, max_delay_s: float = 20.0,
+                 sleep: Callable[[float], None] = time.sleep, rand: Callable[[], float] = random.random):
+        self.model_id = model_id or os.getenv("BEDROCK_MODEL_ID")
+        if agent_factory is None:
+            # Real SDK path. Imported here so the stdlib core never needs strands installed.
+            agent_factory, throttle_errors = self._bedrock_factory(self.model_id, region)
+        self._agent_factory = agent_factory
+        self._throttle_errors = throttle_errors
+        self._max_attempts = max_attempts
+        self._base_delay_s = base_delay_s
+        self._max_delay_s = max_delay_s
+        self._sleep = sleep
+        self._rand = rand
+
+    @staticmethod
+    def _bedrock_factory(model_id: str | None, region: str | None):
         try:
+            from botocore.config import Config
             from strands import Agent
             from strands.models import BedrockModel
+            from strands.types.exceptions import ModelThrottledException
         except ImportError as exc:  # pragma: no cover - optional dependency
             raise RuntimeError("install strands-agents to use the Bedrock provider") from exc
-        model_id = model_id or os.getenv("BEDROCK_MODEL_ID")
         if not model_id:
             raise RuntimeError("set BEDROCK_MODEL_ID to a Bedrock model available in your account")
-        model = BedrockModel(model_id=model_id, region_name=region or os.getenv("AWS_REGION", "us-east-1"),
-                             temperature=0)
-        self._agent_cls = Agent
-        self._model = model
+        model = BedrockModel(
+            model_id=model_id,
+            region_name=region or os.getenv("AWS_REGION", "us-east-1"),
+            temperature=0,
+            # One botocore attempt per call: our loop owns retries (strands maps the
+            # ThrottlingException ClientError to ModelThrottledException for us).
+            boto_client_config=Config(retries={"mode": "standard", "total_max_attempts": 1}, read_timeout=120),
+        )
 
-    def _run(self, system: str, user: str) -> tuple[dict, Usage]:
-        # A fresh agent per call keeps calls stateless and auditable.
-        agent = self._agent_cls(model=self._model, system_prompt=system, callback_handler=None)
-        result = agent(user)
-        usage = Usage()
-        try:  # usage reporting differs across SDK versions; never fail the run on it
-            acc = result.metrics.accumulated_usage
-            usage = Usage(int(acc.get("inputTokens", 0)), int(acc.get("outputTokens", 0)))
-        except Exception:
-            pass
-        return parse_json_object(str(result)), usage
+        def factory(system_prompt: str, messages: list[dict]):
+            # retry_strategy=None disables the SDK's built-in throttle retry (max_attempts=1).
+            return Agent(model=model, system_prompt=system_prompt, messages=messages,
+                         callback_handler=None, retry_strategy=None)
+
+        return factory, (ModelThrottledException,)
+
+    def _call(self, system: str, history: list[dict], prompt: str) -> tuple[str, Usage]:
+        """One model call, retried on throttling only. Each attempt gets a fresh agent,
+        so a failed attempt can never leave half a conversation behind."""
+        for attempt in range(self._max_attempts):
+            agent = self._agent_factory(system_prompt=system, messages=[dict(m) for m in history])
+            try:
+                result = agent(prompt)
+            except self._throttle_errors:
+                if attempt == self._max_attempts - 1:
+                    raise
+                # Full jitter: spreads retries from parallel workers instead of synchronising them.
+                cap = min(self._max_delay_s, self._base_delay_s * (2 ** attempt))
+                delay = self._rand() * cap
+                emit("model_throttled", model_id=self.model_id, attempt=attempt + 1, delay_s=round(delay, 3))
+                self._sleep(delay)
+                continue
+            return str(result), _usage_of(result)
+        raise RuntimeError("unreachable")  # pragma: no cover
+
+    def _run(self, system: str, user: str, validate: Callable[[dict], Any]) -> tuple[dict, Usage]:
+        text, usage = self._call(system, [], user)
+        try:
+            raw = parse_json_object(text)
+            validate(raw)
+            return raw, usage
+        except (ValueError, KeyError, TypeError) as exc:  # ValidationError is a ValueError
+            error = str(exc)
+        emit("model_output_repair", model_id=self.model_id, error=error)
+        history = [{"role": "user", "content": [{"text": user}]},
+                   {"role": "assistant", "content": [{"text": text}]}]
+        repair = (f"Your previous reply failed validation: {error}\n"
+                  "Reply again with ONLY the corrected JSON object, nothing else.")
+        text, repair_usage = self._call(system, history, repair)
+        # No second repair: if this fails too, the step escalates to a human.
+        raw = parse_json_object(text)
+        validate(raw)
+        return raw, usage + repair_usage
 
     def classify(self, txn):
-        return self._run(prompts.INTAKE_SYSTEM, prompts.intake_user(txn.to_dict()))
+        return self._run(prompts.INTAKE_SYSTEM, prompts.intake_user(txn.to_dict()), Classification.parse)
 
     def propose(self, txn, category, findings, allowed, chunks):
         chunk_dicts = [{"chunk_id": c.chunk_id, "header": c.header, "text": c.text} for c in chunks]
+        known = {c.chunk_id for c in chunks}
         return self._run(prompts.RESOLUTION_SYSTEM,
-                         prompts.resolution_user(txn.to_dict(), category.value, findings, allowed, chunk_dicts))
+                         prompts.resolution_user(txn.to_dict(), category.value, findings, allowed, chunk_dicts),
+                         lambda raw: Proposal.parse(raw, known))
 
 
-def make_provider(name: str | None = None) -> LLMProvider:
+def _usage_of(result: Any) -> Usage:
+    """Token usage from a strands AgentResult (metrics.accumulated_usage, checked in 1.65)."""
+    try:
+        acc = result.metrics.accumulated_usage
+        return Usage(int(acc.get("inputTokens", 0)), int(acc.get("outputTokens", 0)))
+    except (AttributeError, TypeError, ValueError):
+        # Missing usage only under-reports cost; it must never fail a triage.
+        return Usage()
+
+
+def make_provider(name: str | None = None, model_id: str | None = None) -> LLMProvider:
     name = (name or os.getenv("LLM_PROVIDER", "mock")).lower()
     if name == "mock":
         return MockProvider()
     if name == "bedrock":
-        return StrandsBedrockProvider()
+        return StrandsBedrockProvider(model_id=model_id)
     raise ValueError(f"unknown provider: {name}")

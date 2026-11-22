@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from . import policy_gate, rules
 from .llm import LLMProvider
 from .models import (Action, Category, CheckResult, Classification, Decision, Proposal,
-                     Route, ValidationError)
+                     Route)
 from .retrieval import PolicyRetriever
 from .store import Store
 from .telemetry import Usage, emit, timed
@@ -38,7 +38,9 @@ def intake(state: dict, deps: Deps) -> dict:
         try:
             raw, usage = deps.provider.classify(txn)
             classification = Classification.parse(raw)
-        except (ValidationError, ValueError, KeyError) as exc:
+        # Any failure in or around the model call (invalid output, throttling that outlived
+        # its retries, access denied, network) fails toward a human, never toward automation.
+        except Exception as exc:  # noqa: BLE001
             classification = Classification(Category.UNKNOWN, 0.0, "intake output invalid")
             usage, errors = Usage(), [f"intake: {exc}"]
         else:
@@ -73,7 +75,9 @@ def resolve(state: dict, deps: Deps) -> dict:
                 state["txn"], state["classification"].category, list(checks.findings),
                 sorted(a.value for a in checks.allowed_actions), chunks)
             proposal = Proposal.parse(raw, known_chunk_ids={c.chunk_id for c in chunks})
-        except (ValidationError, ValueError, KeyError) as exc:
+        # Any failure in or around the model call (invalid output, throttling that outlived
+        # its retries, access denied, network) fails toward a human, never toward automation.
+        except Exception as exc:  # noqa: BLE001
             proposal = Proposal(Action.ESCALATE, "resolution output invalid", ())
             usage, errors = Usage(), [f"resolve: {exc}"]
         else:
