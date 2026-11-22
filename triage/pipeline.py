@@ -12,6 +12,7 @@ from .store import Store
 from .telemetry import Usage
 
 POLICY_DIR = Path(__file__).resolve().parent.parent / "policies"
+FINAL_STEPS = {"act": steps.act, "escalate": steps.escalate, "recommend": steps.recommend}
 
 
 class TriagePipeline:
@@ -24,17 +25,18 @@ class TriagePipeline:
         """Record a transaction as history (used for duplicate checks)."""
         self.history[txn.txn_id] = txn
 
-    def initial_state(self, txn: Transaction) -> dict:
-        return {"txn": txn, "history": self.history, "usage": Usage(), "errors": [], "trace": []}
+    def initial_state(self, txn: Transaction, dry_run: bool = False) -> dict:
+        return {"txn": txn, "history": self.history, "usage": Usage(), "errors": [], "trace": [],
+                "dry_run": dry_run}
 
-    def run(self, txn: Transaction) -> TriageResult:
+    def run(self, txn: Transaction, dry_run: bool = False) -> TriageResult:
         start = time.perf_counter()
-        state = self.initial_state(txn)
+        state = self.initial_state(txn, dry_run)
         for step in (steps.intake, steps.validate, steps.retrieve, steps.resolve, steps.gate):
             state.update(step(state, self.deps))
-        nxt = steps.act if steps.route_after_gate(state) == "act" else steps.escalate
-        state.update(nxt(state, self.deps))
-        self.observe(txn)
+        state.update(FINAL_STEPS[steps.route_after_gate(state)](state, self.deps))
+        if not dry_run:  # a dry run must leave no trace, including in duplicate-check history
+            self.observe(txn)
         return to_result(state, (time.perf_counter() - start) * 1000)
 
 

@@ -101,7 +101,17 @@ def gate(state: dict, deps: Deps) -> dict:
 
 
 def route_after_gate(state: dict) -> str:
+    # The next step is chosen by code from the gate's decision and the caller's mode, never by the model.
+    if state.get("dry_run"):
+        return "recommend"
     return "act" if state["decision"].route == Route.AUTO_RESOLVE else "escalate"
+
+
+def recommend(state: dict, deps: Deps) -> dict:
+    """Dry run: report what would happen and write nothing (no action, no queue entry)."""
+    with timed(state["trace"], "recommend") as t:
+        t["would"] = route_after_gate({**state, "dry_run": False})
+    return {"executed": False, "idempotency_key": None}
 
 
 def act(state: dict, deps: Deps) -> dict:

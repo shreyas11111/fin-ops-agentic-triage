@@ -11,17 +11,12 @@ from pydantic import BaseModel
 
 from triage.models import Transaction, ValidationError
 from triage.pipeline import TriagePipeline
+from triage.runner import make_runner
 from triage.store import Store
 
 app = FastAPI(title="Fin-ops agentic triage", version="0.1.0")
 pipeline = TriagePipeline(store=Store(os.getenv("TRIAGE_DB", "triage.db")))
-
-if os.getenv("ORCHESTRATOR", "local") == "langgraph":
-    from triage.graph import build_graph, run_with_graph
-    _graph = build_graph(pipeline)
-    _run = lambda txn: run_with_graph(pipeline, _graph, txn)  # noqa: E731
-else:
-    _run = pipeline.run
+_run = make_runner(pipeline)  # LangGraph unless ORCHESTRATOR=local
 
 
 class TriageRequest(BaseModel):

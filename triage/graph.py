@@ -27,6 +27,7 @@ class TriageState(TypedDict, total=False):
     decision: Any
     executed: bool
     idempotency_key: Any
+    dry_run: bool
 
 
 def _node(fn, deps):
@@ -47,21 +48,23 @@ def build_graph(pipeline: TriagePipeline):
     g = StateGraph(TriageState)
     for name, fn in (("intake", steps.intake), ("validate", steps.validate), ("retrieve", steps.retrieve),
                      ("resolve", steps.resolve), ("gate", steps.gate), ("act", steps.act),
-                     ("escalate", steps.escalate)):
+                     ("escalate", steps.escalate), ("recommend", steps.recommend)):
         g.add_node(name, _node(fn, deps))
     g.add_edge(START, "intake")
     g.add_edge("intake", "validate")
     g.add_edge("validate", "retrieve")
     g.add_edge("retrieve", "resolve")
     g.add_edge("resolve", "gate")
-    g.add_conditional_edges("gate", steps.route_after_gate, {"act": "act", "escalate": "escalate"})
-    g.add_edge("act", END)
-    g.add_edge("escalate", END)
+    g.add_conditional_edges("gate", steps.route_after_gate,
+                            {"act": "act", "escalate": "escalate", "recommend": "recommend"})
+    for final in ("act", "escalate", "recommend"):
+        g.add_edge(final, END)
     return g.compile()
 
 
-def run_with_graph(pipeline: TriagePipeline, graph, txn: Transaction) -> TriageResult:
+def run_with_graph(pipeline: TriagePipeline, graph, txn: Transaction, dry_run: bool = False) -> TriageResult:
     start = time.perf_counter()
-    final = graph.invoke(pipeline.initial_state(txn))
-    pipeline.observe(txn)
+    final = graph.invoke(pipeline.initial_state(txn, dry_run))
+    if not dry_run:
+        pipeline.observe(txn)
     return to_result(final, (time.perf_counter() - start) * 1000)

@@ -5,13 +5,13 @@ docs/RUNBOOK.md. Payload: {"transaction": {...}}.
 """
 from bedrock_agentcore import BedrockAgentCoreApp
 
-from triage.graph import build_graph, run_with_graph
 from triage.models import Transaction, ValidationError
 from triage.pipeline import TriagePipeline
+from triage.runner import make_runner
 
 app = BedrockAgentCoreApp()
 pipeline = TriagePipeline()
-graph = build_graph(pipeline)
+run = make_runner(pipeline)  # LangGraph unless ORCHESTRATOR=local
 
 
 @app.entrypoint
@@ -20,7 +20,7 @@ def invoke(payload: dict) -> dict:
         txn = Transaction.from_dict(payload.get("transaction", {}))
     except ValidationError as exc:
         return {"error": str(exc)}
-    return run_with_graph(pipeline, graph, txn).to_dict()
+    return run(txn).to_dict()
 
 
 if __name__ == "__main__":
