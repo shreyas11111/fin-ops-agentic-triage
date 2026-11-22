@@ -45,14 +45,27 @@ python -m evals.run_evals                   # golden set + threshold gate (mock 
 python -m evals.load_test --n 2000          # a synthetic day through the pipeline
 ```
 
-With real models on Amazon Bedrock:
+With real models on Amazon Bedrock (needs AWS credentials with `bedrock:InvokeModel` and model access enabled in the console):
 
 ```bash
+python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-export BEDROCK_MODEL_ID=<a model you have access to>   AWS_REGION=us-east-1
+export AWS_REGION=us-east-1
+export BEDROCK_MODEL_ID=<model or inference-profile ID you have access to>
 python -m evals.run_evals --provider bedrock
 LLM_PROVIDER=bedrock ORCHESTRATOR=langgraph uvicorn app.api:app
 ```
+
+To compare two models side by side, set a second model and each model's token prices (per 1,000 tokens, from the Bedrock pricing page for your region). Cost shows as "not set" rather than $0 if prices are missing.
+
+```bash
+export BEDROCK_MODEL_ID_B=<second model ID>
+export PRICE_INPUT_PER_1K=<A input>    PRICE_OUTPUT_PER_1K=<A output>
+export PRICE_INPUT_PER_1K_B=<B input>  PRICE_OUTPUT_PER_1K_B=<B output>
+python -m evals.run_evals --provider bedrock --compare
+```
+
+This writes `evals/results/compare_<timestamp>.{md,json}` and replaces the table under **Bedrock results** below. Each run costs real money: 29 cases × about 2 model calls × 2 models, plus one repair call for any invalid output.
 
 ## Current results
 
@@ -66,7 +79,11 @@ Mock provider, measured with the commands above. The mock exercises the harness 
 | Automated actions with a policy citation | 100% |
 | Throughput, synthetic day of 2,303 exceptions | about 10,000 per second, deterministic layers only |
 
-**Bedrock results:** _run `python -m evals.run_evals --provider bedrock` and record them here, including tokens and cost per transaction._
+**Bedrock results:** written by `python -m evals.run_evals --provider bedrock --compare`.
+
+<!-- compare:start -->
+_Not run yet._
+<!-- compare:end -->
 
 ## Design decisions
 
