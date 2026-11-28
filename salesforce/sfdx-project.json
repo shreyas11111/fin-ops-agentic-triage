@@ -1,0 +1,5 @@
+{
+  "packageDirectories": [{ "path": "force-app", "default": true }],
+  "name": "fin-ops-triage-case-fields",
+  "sourceApiVersion": "68.0"
+}

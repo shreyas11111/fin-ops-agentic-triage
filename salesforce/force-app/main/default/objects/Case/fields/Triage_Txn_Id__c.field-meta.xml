@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Triage_Txn_Id__c</fullName>
+    <description>Transaction ID from the triage service. External ID used to upsert, so a retried sync updates the same Case instead of creating another.</description>
+    <externalId>true</externalId>
+    <label>Triage Txn Id</label>
+    <length>64</length>
+    <required>false</required>
+    <type>Text</type>
+    <unique>true</unique>
+    <caseSensitive>true</caseSensitive>
+</CustomField>

@@ -9,6 +9,8 @@ Demo-only controls (fault injection) exist only when DEMO_MODE=1.
 from __future__ import annotations
 
 import os
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -16,6 +18,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from triage import observability
+from triage.integrations.salesforce import SalesforceClient, sync_outbox
 from triage.models import Transaction, ValidationError
 from triage.pipeline import TriagePipeline
 from triage.runner import make_runner
@@ -39,7 +42,12 @@ def _page(name: str) -> HTMLResponse:
 
 
 def build_app(pipeline: TriagePipeline | None = None, *, metrics_path: str | None = None,
-              demo_mode: bool | None = None, orchestrator: str | None = None) -> FastAPI:
+              demo_mode: bool | None = None, orchestrator: str | None = None,
+              salesforce: SalesforceClient | None = None, sync_interval_s: float | None = None) -> FastAPI:
+    """salesforce: a client for the outbox sync (default: from SF_* env when SALESFORCE_SYNC=1).
+    sync_interval_s: background sync period; 0 disables the worker (tests sync by hand)."""
+    if sync_interval_s is None:
+        sync_interval_s = float(os.getenv("SALESFORCE_SYNC_INTERVAL_S", "2"))
     configure_logging()
     if pipeline is None:
         store, history = make_persistence(os.getenv("TRIAGE_DB", "triage.db"))  # STORE=sqlite|dynamodb
@@ -53,7 +61,38 @@ def build_app(pipeline: TriagePipeline | None = None, *, metrics_path: str | Non
             sink.write(triage_metrics(result))
 
     run = make_runner(pipeline, orchestrator, on_result=record)  # LangGraph unless ORCHESTRATOR=local
-    app = FastAPI(title="Fin-ops agentic triage", version="0.2.0")
+    store = pipeline.deps.store
+
+    if salesforce is None and os.getenv("SALESFORCE_SYNC") == "1":
+        salesforce = SalesforceClient.from_env()
+    if salesforce is not None and not hasattr(store, "pending_outbox"):
+        # The outbox lives in the SQLite store; refusing beats silently never syncing.
+        raise RuntimeError("Salesforce sync needs STORE=sqlite (the DynamoDB store has no outbox yet)")
+    sync_lock = threading.Lock()  # one sync pass at a time; upserts make overlap safe anyway
+
+    def sync_now() -> dict:
+        with sync_lock:
+            return sync_outbox(store, salesforce)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        stop = threading.Event()
+        worker = None
+        if salesforce is not None and sync_interval_s > 0:
+            def loop():
+                while not stop.wait(sync_interval_s):
+                    try:
+                        sync_now()
+                    except Exception as exc:  # noqa: BLE001 - the worker must outlive one bad pass
+                        emit("salesforce_sync_pass_failed", error=str(exc))
+            worker = threading.Thread(target=loop, name="salesforce-sync", daemon=True)
+            worker.start()
+        yield
+        stop.set()
+        if worker:
+            worker.join(timeout=5)
+
+    app = FastAPI(title="Fin-ops agentic triage", version="0.2.0", lifespan=lifespan)
     app.state.pipeline = pipeline
 
     @app.get("/health")
@@ -80,8 +119,28 @@ def build_app(pipeline: TriagePipeline | None = None, *, metrics_path: str | Non
 
     @app.get("/v1/observability")
     def observability_view():
+        outbox = store.outbox_counts() if hasattr(store, "outbox_counts") else None
         return observability.summarize(observability.load_events(metrics_path),
-                                       store_counts=pipeline.deps.store.counts())
+                                       store_counts=store.counts(), outbox=outbox)
+
+    @app.get("/v1/salesforce/outbox")
+    def outbox_view():
+        if not hasattr(store, "outbox_counts"):
+            raise HTTPException(status_code=404, detail="this store has no outbox")
+        return {"enabled": salesforce is not None, "counts": store.outbox_counts(),
+                "recent_failures": store.outbox_failures()}
+
+    @app.post("/v1/salesforce/sync")
+    def trigger_sync():
+        if salesforce is None:
+            raise HTTPException(status_code=409, detail="Salesforce sync is off (set SALESFORCE_SYNC=1)")
+        return sync_now()
+
+    @app.post("/v1/salesforce/requeue-failed")
+    def requeue_failed():
+        if not hasattr(store, "requeue_failed"):
+            raise HTTPException(status_code=404, detail="this store has no outbox")
+        return {"requeued": store.requeue_failed()}
 
     @app.get("/dashboard", response_class=HTMLResponse)
     def dashboard():
