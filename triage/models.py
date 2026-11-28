@@ -35,6 +35,7 @@ class Action(str, Enum):
 class Route(str, Enum):
     AUTO_RESOLVE = "AUTO_RESOLVE"
     ESCALATE = "ESCALATE"
+    PENDING_APPROVAL = "PENDING_APPROVAL"  # eligible, but the release stage requires a person to approve
 
 
 TXN_TYPES = {"DISBURSEMENT", "ACH_DEPOSIT", "TRANSFER", "WITHDRAWAL", "SETTLEMENT"}

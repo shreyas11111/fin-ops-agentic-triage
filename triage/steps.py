@@ -6,11 +6,13 @@ CI) and the LangGraph graph (graph.py). One implementation, two orchestrators.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 from . import policy_gate, rules
 from .llm import LLMProvider
 from .models import (Action, Category, CheckResult, Classification, Decision, Proposal,
                      Route)
+from .release import ReleaseControls, Stage
 from .retrieval import PolicyRetriever
 from .store import Store
 from .telemetry import Usage, emit, timed
@@ -38,6 +40,9 @@ class Deps:
     provider: LLMProvider
     retriever: PolicyRetriever
     store: Store
+    # Returns the current release controls; read on every gate decision so a change in
+    # stage applies to the next transaction without a restart. None: LIMITED_AUTO.
+    controls: Callable[[], ReleaseControls] | None = None
 
 
 def intake(state: dict, deps: Deps) -> dict:
@@ -102,17 +107,29 @@ def resolve(state: dict, deps: Deps) -> dict:
 
 
 def gate(state: dict, deps: Deps) -> dict:
+    errors = []
     with timed(state["trace"], "gate") as t:
-        decision: Decision = policy_gate.decide(state["txn"], state["classification"], state["checks"], state["proposal"])
+        try:
+            controls = deps.controls() if deps.controls else None
+        except Exception as exc:  # noqa: BLE001
+            # Controls we can't read are treated as the most restrictive stage, never the least.
+            controls, errors = ReleaseControls(Stage.READ_ONLY), [f"gate: release controls unreadable: {exc}"]
+        decision: Decision = policy_gate.decide(state["txn"], state["classification"], state["checks"],
+                                                state["proposal"], controls)
         t["route"] = decision.route.value
-    return {"decision": decision}
+    return {"decision": decision, "errors": state["errors"] + errors}
 
 
 def route_after_gate(state: dict) -> str:
     # The next step is chosen by code from the gate's decision and the caller's mode, never by the model.
     if state.get("dry_run"):
         return "recommend"
-    return "act" if state["decision"].route == Route.AUTO_RESOLVE else "escalate"
+    route = state["decision"].route
+    if route == Route.AUTO_RESOLVE:
+        return "act"
+    if route == Route.PENDING_APPROVAL:
+        return "await_approval"
+    return "escalate"
 
 
 def recommend(state: dict, deps: Deps) -> dict:
@@ -131,16 +148,32 @@ def act(state: dict, deps: Deps) -> dict:
     return {"executed": executed, "idempotency_key": key}
 
 
+def _case_payload(state: dict) -> dict:
+    """What a person needs to decide without starting from scratch."""
+    return {
+        "transaction": state["txn"].to_dict(),
+        "classification": state["classification"].__dict__ | {"category": state["classification"].category.value},
+        "findings": list(state["checks"].findings),
+        "proposed_action": state["proposal"].action.value,
+        "agent_rationale": state["proposal"].rationale,
+        "citations": list(state["proposal"].citations),
+    }
+
+
 def escalate(state: dict, deps: Deps) -> dict:
     txn, decision = state["txn"], state["decision"]
     with timed(state["trace"], "escalate"):
-        payload = {
-            "transaction": txn.to_dict(),
-            "classification": state["classification"].__dict__ | {"category": state["classification"].category.value},
-            "findings": list(state["checks"].findings),
-            "agent_rationale": state["proposal"].rationale,
-            "citations": list(state["proposal"].citations),
-        }
-        deps.store.escalate(txn.txn_id, state["classification"].category.value, list(decision.reasons), payload)
+        deps.store.escalate(txn.txn_id, state["classification"].category.value, list(decision.reasons),
+                            _case_payload(state))
     emit("escalated", txn_id=txn.txn_id, reasons=list(decision.reasons))
+    return {"executed": False, "idempotency_key": None}
+
+
+def await_approval(state: dict, deps: Deps) -> dict:
+    """HUMAN_APPROVED stage: record the eligible action and execute nothing. The approval
+    endpoint executes it later, through the same idempotent execute_once."""
+    txn, decision = state["txn"], state["decision"]
+    with timed(state["trace"], "await_approval"):
+        deps.store.request_approval(txn.txn_id, decision.action.value, _case_payload(state))
+    emit("approval_requested", txn_id=txn.txn_id, action=decision.action.value)
     return {"executed": False, "idempotency_key": None}

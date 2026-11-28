@@ -43,6 +43,10 @@ class Store:
             CREATE TABLE IF NOT EXISTS outbox (
                 txn_id TEXT PRIMARY KEY, payload TEXT, status TEXT, attempts INTEGER DEFAULT 0,
                 last_error TEXT, case_id TEXT, updated_at TEXT);
+            CREATE TABLE IF NOT EXISTS approvals (
+                txn_id TEXT PRIMARY KEY, action TEXT, payload TEXT, status TEXT DEFAULT 'PENDING',
+                requested_at TEXT, decided_at TEXT, decided_by TEXT);
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
             """
         )
 
@@ -122,6 +126,59 @@ class Store:
         counts = {"PENDING": 0, "SYNCED": 0, "FAILED": 0}
         counts.update(dict(self._read("SELECT status, COUNT(*) FROM outbox GROUP BY status")))
         return counts
+
+    # --- approvals (HUMAN_APPROVED stage) ------------------------------------------------
+
+    def request_approval(self, txn_id: str, action: str, payload: dict) -> None:
+        with self._lock, self._db:
+            # A re-triage refreshes a pending request but never reopens a decided one.
+            self._db.execute(
+                """INSERT INTO approvals (txn_id, action, payload, status, requested_at) VALUES (?, ?, ?, 'PENDING', ?)
+                   ON CONFLICT(txn_id) DO UPDATE SET action=excluded.action, payload=excluded.payload,
+                   requested_at=excluded.requested_at WHERE approvals.status='PENDING'""",
+                (txn_id, action, json.dumps(payload, default=str), _now()))
+
+    def get_approval(self, txn_id: str) -> dict | None:
+        rows = self._read("SELECT txn_id, action, payload, status, requested_at, decided_at, decided_by "
+                          "FROM approvals WHERE txn_id=?", (txn_id,))
+        if not rows:
+            return None
+        keys = ("txn_id", "action", "payload", "status", "requested_at", "decided_at", "decided_by")
+        return dict(zip(keys, rows[0]))
+
+    def decide_approval(self, txn_id: str, status: str, by: str) -> bool:
+        """Move PENDING to APPROVED or REJECTED. True only for the caller that won: the
+        WHERE status='PENDING' makes two simultaneous clicks resolve to one decision."""
+        with self._lock, self._db:
+            return self._db.execute(
+                "UPDATE approvals SET status=?, decided_at=?, decided_by=? WHERE txn_id=? AND status='PENDING'",
+                (status, _now(), by, txn_id)).rowcount == 1
+
+    def pending_approvals(self, limit: int = 50) -> list[dict]:
+        rows = self._read("SELECT txn_id, action, payload, requested_at FROM approvals WHERE status='PENDING' "
+                          "ORDER BY requested_at DESC LIMIT ?", (limit,))
+        out = []
+        for txn_id, action, payload, at in rows:
+            p = json.loads(payload)
+            out.append({"txn_id": txn_id, "action": action, "requested_at": at,
+                        "category": p["classification"]["category"], "amount": p["transaction"]["amount"],
+                        "findings": p["findings"], "citations": p["citations"], "agent_rationale": p["agent_rationale"]})
+        return out
+
+    def approval_counts(self) -> dict:
+        counts = {"PENDING": 0, "APPROVED": 0, "REJECTED": 0}
+        counts.update(dict(self._read("SELECT status, COUNT(*) FROM approvals GROUP BY status")))
+        return counts
+
+    # --- runtime settings ------------------------------------------------------------------
+
+    def get_setting(self, key: str) -> str | None:
+        rows = self._read("SELECT value FROM settings WHERE key=?", (key,))
+        return rows[0][0] if rows else None
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._lock, self._db:
+            self._db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?, ?)", (key, value, _now()))
 
     def outbox_failures(self, limit: int = 20) -> list[dict]:
         rows = self._read("SELECT txn_id, attempts, last_error, status FROM outbox "

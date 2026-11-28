@@ -53,6 +53,13 @@
   button.primary { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 7px 14px;
                    font: inherit; cursor: pointer; margin-top: 10px; }
   .hidden { display: none; }
+  .opt { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; cursor: pointer; }
+  .opt small { display: block; color: var(--muted); }
+  .appr { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 10px 0; border-top: 1px solid var(--line); }
+  .appr:first-child { border-top: 0; }
+  .appr button { margin-left: 6px; }
+  button.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+                 padding: 6px 12px; font: inherit; cursor: pointer; }
   .empty { color: var(--muted); font-size: 13px; }
 </style>
 </head>
@@ -103,7 +110,18 @@
       <button class="primary" id="apply">Apply</button>
       <div class="note">Faults never cause automation: every invalid output escalates to an analyst.</div>
     </div>
-    <div class="card controls hidden" id="stage-card"></div>
+    <div class="card controls" id="stage-card">
+      <h2>Release controls</h2>
+      <div id="stages"></div>
+      <label>Categories allowed to automate</label>
+      <div id="cats"></div>
+      <button class="primary" id="apply-stage">Apply (no restart)</button>
+      <div class="note">Read on every transaction: the next one uses the new stage. Stages only ever remove automation.</div>
+    </div>
+  </div>
+  <div class="card" id="approvals-card" style="margin-top:12px">
+    <h2>Awaiting one-click approval <span id="appr-count"></span></h2>
+    <div id="approvals"><div class="empty">Nothing waiting. Switch to HUMAN_APPROVED to route eligible cases here.</div></div>
   </div>
 </main>
 <script>
@@ -179,9 +197,58 @@ async function refresh() {
   } catch (e) { $("b-updated").textContent = "service unreachable"; }
 }
 
+const STAGE_HELP = {
+  READ_ONLY: "Nothing executes. Every case goes to a person with the recommendation.",
+  HUMAN_APPROVED: "Eligible cases wait here for one-click approval, then execute once.",
+  LIMITED_AUTO: "Eligible cases execute automatically.",
+};
+
+async function loadControls() {
+  const c = await (await fetch("/v1/release-controls")).json();
+  $("b-stage").textContent = `stage: ${c.stage}`;
+  $("stages").innerHTML = c.stages.map((s) => `<label class="opt"><input type="radio" name="stage" value="${s}"
+    ${s === c.stage ? "checked" : ""}><span><b>${s}</b><small>${STAGE_HELP[s]}</small></span></label>`).join("");
+  $("cats").innerHTML = c.automatable_categories.map((cat) => `<label class="opt"><input type="checkbox" value="${cat}"
+    ${c.auto_categories === null || c.auto_categories.includes(cat) ? "checked" : ""}><span>${cat}</span></label>`).join("");
+}
+
+async function loadApprovals() {
+  const r = await fetch("/v1/approvals");
+  if (!r.ok) return;
+  const d = await r.json();
+  $("appr-count").textContent = d.pending.length ? `(${d.pending.length})` : "";
+  if (!d.pending.length) {
+    $("approvals").innerHTML = '<div class="empty">Nothing waiting. Switch to HUMAN_APPROVED to route eligible cases here.</div>';
+    return;
+  }
+  $("approvals").innerHTML = d.pending.map((a) => `<div class="appr"><div>
+      <b>${esc(a.action)}</b> · ${esc(a.txn_id)} · ${esc(a.category)} · $${Number(a.amount).toLocaleString()}
+      <div class="note">${esc(a.findings.join("; "))}${a.citations.length ? " · cites " + esc(a.citations.join(", ")) : ""}</div></div>
+      <div><button class="primary" data-id="${esc(a.txn_id)}" data-act="approve">Approve</button>
+      <button class="ghost" data-id="${esc(a.txn_id)}" data-act="reject">Reject</button></div></div>`).join("");
+  $("approvals").querySelectorAll("button").forEach((b) => b.onclick = async () => {
+    b.disabled = true;
+    const path = b.dataset.act === "approve" ? "" : "/reject";
+    await fetch(`/v1/approvals/${encodeURIComponent(b.dataset.id)}${path}`, {method: "POST",
+      headers: {"Content-Type": "application/json"}, body: JSON.stringify({approver: "ops.lead"})});
+    loadApprovals();
+  });
+}
+window.onRefresh = () => loadApprovals();
+
+$("apply-stage").onclick = async () => {
+  const stage = document.querySelector('input[name="stage"]:checked').value;
+  const cats = [...$("cats").querySelectorAll("input:checked")].map((x) => x.value);
+  const r = await fetch("/v1/release-controls", {method: "PUT", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({stage, auto_categories: cats, changed_by: "dashboard"})});
+  if (!r.ok) alert((await r.json()).detail);
+  loadControls();
+};
+
 async function init() {
   const h = await (await fetch("/health")).json();
   $("b-provider").textContent = `provider: ${h.provider}`;
+  loadControls();
   if (h.demo_mode) {
     $("demo").classList.remove("hidden");
     const f = await (await fetch("/v1/demo/faults")).json();

@@ -12,13 +12,15 @@ from .store import Store
 from .telemetry import Usage
 
 POLICY_DIR = Path(__file__).resolve().parent.parent / "policies"
-FINAL_STEPS = {"act": steps.act, "escalate": steps.escalate, "recommend": steps.recommend}
+FINAL_STEPS = {"act": steps.act, "escalate": steps.escalate, "recommend": steps.recommend,
+               "await_approval": steps.await_approval}
 
 
 class TriagePipeline:
     def __init__(self, provider: LLMProvider | None = None, store: Store | None = None,
-                 policy_dir: str | Path = POLICY_DIR, history=None):
-        self.deps = steps.Deps(provider or make_provider(), PolicyRetriever(policy_dir), store or Store())
+                 policy_dir: str | Path = POLICY_DIR, history=None, controls=None):
+        # controls: a callable returning the current ReleaseControls (None: LIMITED_AUTO).
+        self.deps = steps.Deps(provider or make_provider(), PolicyRetriever(policy_dir), store or Store(), controls)
         # Anything with .get(txn_id) and item assignment: a dict in-process, or
         # DynamoHistory when the runtime has no memory between sessions.
         self.history = {} if history is None else history

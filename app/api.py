@@ -17,8 +17,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from triage import observability
+from triage import observability, release
 from triage.integrations.salesforce import SalesforceClient, sync_outbox
+from triage.release import AUTOMATABLE, ControlsSource, ReleaseControls, Stage
 from triage.models import Transaction, ValidationError
 from triage.pipeline import TriagePipeline
 from triage.runner import make_runner
@@ -30,6 +31,17 @@ STATIC = Path(__file__).resolve().parent / "static"
 
 class TriageRequest(BaseModel):
     transaction: dict
+
+
+class ControlsChange(BaseModel):
+    stage: str
+    auto_categories: list[str] | None = None
+    changed_by: str = Field(default="dashboard", max_length=100)
+
+
+class Approver(BaseModel):
+    approver: str = Field(min_length=1, max_length=100)
+    note: str = Field(default="", max_length=500)
 
 
 class FaultSettings(BaseModel):
@@ -55,10 +67,15 @@ def build_app(pipeline: TriagePipeline | None = None, *, metrics_path: str | Non
     metrics_path = metrics_path or os.getenv("METRICS_FILE", "logs/metrics.jsonl")
     demo_mode = os.getenv("DEMO_MODE") == "1" if demo_mode is None else demo_mode
     sink = MetricsSink(metrics_path)
+    controls = ControlsSource(pipeline.deps.store)
+    if pipeline.deps.controls is None:
+        pipeline.deps.controls = controls.get
+    if controls.get().stage == Stage.HUMAN_APPROVED and not hasattr(pipeline.deps.store, "request_approval"):
+        raise RuntimeError("HUMAN_APPROVED needs STORE=sqlite (the DynamoDB store has no approvals table yet)")
 
     def record(result, dry_run: bool) -> None:
         if not dry_run:  # a dry run is a question, not a transaction; it isn't counted
-            sink.write(triage_metrics(result))
+            sink.write(triage_metrics(result, controls.get().stage.value))
 
     run = make_runner(pipeline, orchestrator, on_result=record)  # LangGraph unless ORCHESTRATOR=local
     store = pipeline.deps.store
@@ -97,7 +114,8 @@ def build_app(pipeline: TriagePipeline | None = None, *, metrics_path: str | Non
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "provider": pipeline.deps.provider.name, "demo_mode": demo_mode}
+        return {"status": "ok", "provider": pipeline.deps.provider.name, "demo_mode": demo_mode,
+                "release_stage": controls.get().stage.value}
 
     @app.post("/v1/triage")
     def triage(req: TriageRequest):
@@ -145,6 +163,46 @@ def build_app(pipeline: TriagePipeline | None = None, *, metrics_path: str | Non
     @app.get("/dashboard", response_class=HTMLResponse)
     def dashboard():
         return _page("dashboard.html")
+
+    # --- release controls (Phase 7) -------------------------------------------------------
+    # No auth here: this is a local demo. In production these two endpoints belong to the
+    # operations lead's role only (IAM on the invoke path), and every change is logged.
+
+    @app.get("/v1/release-controls")
+    def get_controls():
+        return {**controls.get().to_dict(), "runtime_changeable": controls.persistent,
+                "stages": [s.value for s in Stage], "automatable_categories": list(AUTOMATABLE)}
+
+    @app.put("/v1/release-controls")
+    def put_controls(change: ControlsChange):
+        try:
+            new = ReleaseControls.parse(change.stage, change.auto_categories)
+            controls.set(new, change.changed_by)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        return get_controls()
+
+    @app.get("/v1/approvals")
+    def approvals(limit: int = 50):
+        if not hasattr(store, "pending_approvals"):
+            raise HTTPException(status_code=404, detail="this store has no approvals table")
+        return {"pending": store.pending_approvals(min(max(limit, 1), 200)), "counts": store.approval_counts()}
+
+    @app.post("/v1/approvals/{txn_id}")
+    def approve_one(txn_id: str, who: Approver):
+        try:
+            return release.approve(store, txn_id, who.approver, controls.get())
+        except release.ApprovalError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc))
+
+    @app.post("/v1/approvals/{txn_id}/reject")
+    def reject_one(txn_id: str, who: Approver):
+        try:
+            return release.reject(store, txn_id, who.approver, who.note)
+        except release.ApprovalError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc))
 
     if demo_mode:
         provider = pipeline.deps.provider

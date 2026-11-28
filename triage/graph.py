@@ -48,16 +48,17 @@ def build_graph(pipeline: TriagePipeline):
     g = StateGraph(TriageState)
     for name, fn in (("intake", steps.intake), ("validate", steps.validate), ("retrieve", steps.retrieve),
                      ("resolve", steps.resolve), ("gate", steps.gate), ("act", steps.act),
-                     ("escalate", steps.escalate), ("recommend", steps.recommend)):
+                     ("escalate", steps.escalate), ("recommend", steps.recommend),
+                     ("await_approval", steps.await_approval)):
         g.add_node(name, _node(fn, deps))
     g.add_edge(START, "intake")
     g.add_edge("intake", "validate")
     g.add_edge("validate", "retrieve")
     g.add_edge("retrieve", "resolve")
     g.add_edge("resolve", "gate")
-    g.add_conditional_edges("gate", steps.route_after_gate,
-                            {"act": "act", "escalate": "escalate", "recommend": "recommend"})
-    for final in ("act", "escalate", "recommend"):
+    finals = ("act", "escalate", "recommend", "await_approval")
+    g.add_conditional_edges("gate", steps.route_after_gate, {f: f for f in finals})
+    for final in finals:
         g.add_edge(final, END)
     return g.compile()
 

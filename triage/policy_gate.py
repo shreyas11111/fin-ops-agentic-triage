@@ -3,9 +3,13 @@ from __future__ import annotations
 
 from . import config
 from .models import Action, CheckResult, Classification, Decision, Proposal, Route, Transaction
+from .release import ReleaseControls, Stage
 
 
-def decide(txn: Transaction, classification: Classification, checks: CheckResult, proposal: Proposal) -> Decision:
+def decide(txn: Transaction, classification: Classification, checks: CheckResult, proposal: Proposal,
+           controls: ReleaseControls | None = None) -> Decision:
+    """controls: the release stage and category allow list (default: LIMITED_AUTO, all
+    categories, which is the behaviour before release controls existed)."""
     reasons: list[str] = []
 
     if classification.confidence < config.MIN_CONFIDENCE:
@@ -24,4 +28,17 @@ def decide(txn: Transaction, classification: Classification, checks: CheckResult
 
     if reasons:
         return Decision(Route.ESCALATE, Action.ESCALATE, tuple(dict.fromkeys(reasons)))
+
+    # Release controls run last and can only take automation away: by this point the case
+    # has already passed every check, so no stage can let an ineligible case through.
+    controls = controls or ReleaseControls()
+    if not controls.allows(classification.category):
+        return Decision(Route.ESCALATE, Action.ESCALATE,
+                        (f"release stage: {classification.category.value} is not enabled for automation",))
+    if controls.stage == Stage.READ_ONLY:
+        return Decision(Route.ESCALATE, Action.ESCALATE,
+                        (f"release stage READ_ONLY: recommended {proposal.action.value}, nothing executed",))
+    if controls.stage == Stage.HUMAN_APPROVED:
+        return Decision(Route.PENDING_APPROVAL, proposal.action,
+                        ("release stage HUMAN_APPROVED: all checks passed; awaiting one-click approval",))
     return Decision(Route.AUTO_RESOLVE, proposal.action, ("all checks passed; action permitted and cited",))
