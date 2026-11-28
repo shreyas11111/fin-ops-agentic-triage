@@ -38,3 +38,23 @@ jobs:
         run: python -c "import langgraph.graph, mcp.server.mcpserver, strands, fastapi"
       - name: Full test suite, including parity and MCP tests
         run: python -m unittest discover -s tests -v
+
+  # The CDK stack: synth with cdk-nag (any unacknowledged finding fails), plus template
+  # assertions. No AWS credentials: synth never calls AWS, and the image isn't built here.
+  infra-synth:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@v4  # aws-cdk-lib runs its constructs on Node through jsii
+        with:
+          node-version: "22"
+      - name: Install CDK libraries
+        run: pip install -r infra/requirements.txt
+      - name: CDK packages import (a skipped infra test would look like a pass)
+        run: python -c "import aws_cdk, cdk_nag"
+      - name: Synth with cdk-nag, and stack assertions
+        run: python -m unittest tests.test_infra -v

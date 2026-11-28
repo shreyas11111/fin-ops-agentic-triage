@@ -6,3 +6,4 @@ data/sample_day.jsonl
 evals/results/
 .venv/
 .DS_Store
+cdk.out/

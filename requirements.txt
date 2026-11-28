@@ -7,4 +7,5 @@ pydantic>=2.6
 langgraph>=1.2,<2
 mcp>=2.3,<3          # MCPServer API; mcp 1.x (FastMCP) is not compatible
 strands-agents>=1.65,<2
-bedrock-agentcore>=0.1
+bedrock-agentcore>=1.28,<2   # BedrockAgentCoreApp: /invocations and /ping on :8080 (checked in 1.28.0)
+boto3>=1.44,<2               # STORE=dynamodb and scripts/invoke_runtime.py (checked in 1.44.9)

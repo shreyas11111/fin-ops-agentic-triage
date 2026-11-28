@@ -1,0 +1,9 @@
+# The build context is the repo root (CDK builds the AgentCore image from it), so keep
+# it to what the image needs. Without this, .venv and cdk.out would be hashed and sent.
+*
+!requirements.txt
+!triage/
+!app/
+!policies/
+**/__pycache__
+**/*.pyc

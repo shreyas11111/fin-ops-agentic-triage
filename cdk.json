@@ -1,0 +1,5 @@
+{
+  "app": "python -m infra.app",
+  "output": "cdk.out",
+  "watch": {"exclude": ["cdk.out", ".venv", "**/__pycache__"]}
+}
