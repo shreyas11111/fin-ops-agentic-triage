@@ -2,6 +2,31 @@
 
 Where the code met a real SDK and reality differed from what was assumed, or where a choice needed recording. Newest first.
 
+## 2026-11-28: Phase 3, where the workflow runs: AgentCore Runtime in a private VPC
+
+**Decision: AgentCore Runtime in VPC mode, in us-east-1. Not ECS Fargate.** Recorded before any stack code was written, as the phase asks.
+
+Evidence (AWS docs read on 2026-11-28, and the installed packages):
+
+| Question | What the evidence says | Source |
+| --- | --- | --- |
+| Does Runtime support private VPC mode in us-east-1? | Yes. Runtime, Code Interpreter and Browser support VPC mode. In us-east-1 the subnets must be in AZ IDs `use1-az1`, `use1-az2`, `use1-az4`, or `use1-az6` (platform V2 only). Subnets in other AZs fail at creation | [Configure AgentCore Runtime and tools for VPC](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agentcore-vpc.html) |
+| Can it run with no internet route? | Yes, if the VPC has endpoints for ECR (`ecr.api`, `ecr.dkr`), S3 (gateway, for image layers) and CloudWatch Logs. The docs call these required when the VPC has no internet access | same page |
+| How is it invoked? | `InvokeAgentRuntime`, `POST /runtimes/{agentRuntimeArn}/invocations`, needs `bedrock-agentcore:InvokeAgentRuntime`. botocore 1.44.9's model confirms signing name `bedrock-agentcore` (SigV4) | [InvokeAgentRuntime API](https://docs.aws.amazon.com/bedrock-agentcore/latest/APIReference/API_InvokeAgentRuntime.html) |
+| What must the container do? | Serve HTTP on port 8080 on 0.0.0.0, with `POST /invocations` and `GET /ping`. Image must be ARM64. `bedrock-agentcore` 1.28.0's `BedrockAgentCoreApp.run(port=8080)` already serves both routes on `0.0.0.0` | [HTTP protocol contract](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-http-protocol-contract.html), installed source |
+| Is there a CDK construct? | Yes, stable in `aws-cdk-lib` 2.278.0: `aws_cdk.aws_bedrockagentcore.Runtime`, `RuntimeNetworkConfiguration.using_vpc(scope, vpc=, vpc_subnets=)`, `RuntimeAuthorizerConfiguration.using_iam()`, `AgentRuntimeArtifact.from_asset(directory, platform=, target=)`. `ec2.InterfaceVpcEndpointAwsService` has the ECR, Logs and Bedrock runtime endpoints | installed source (`inspect.signature`) |
+| What does the execution role need? | ECR pull, CloudWatch Logs under `/aws/bedrock-agentcore/runtimes/*`, X-Ray, `cloudwatch:PutMetricData` in the `bedrock-agentcore` namespace, and Bedrock invoke for model calls | [Runtime permissions](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-permissions.html) |
+
+Why AgentCore over Fargate: the service is already written for it (`app/agentcore_entry.py`). Invocation is IAM-authorized by the service, so there's no load balancer to run and pay for. It has no idle tasks either.
+
+Consequences, and where this departs from the phase prompt:
+
+- **No API Gateway or VPC link.** The prompt assumed a service behind a load balancer. AgentCore Runtime has no load balancer to link to, and its own invoke API is already IAM-only (`RuntimeAuthorizerConfiguration.using_iam()`). Putting API Gateway in front would add a second auth layer, a second bill and a proxy integration to maintain, with no gain in what is reachable. "Nothing is public" means here: no public subnets, no internet gateway, no NAT, and the only way in is a SigV4-signed call from a principal granted `InvokeAgentRuntime`. The stack creates one such role. The AgentCore data-plane API endpoint is a regional AWS endpoint, like DynamoDB's. A private ingress path (an AgentCore interface endpoint for callers inside a VPC) can be added later. The docs mention one, but I couldn't confirm the Runtime data-plane service name, so it isn't built.
+- **Fewer interface endpoints than the prompt listed.** Only what the runtime calls: ECR api and dkr, CloudWatch Logs, and Bedrock runtime (only when a real model is configured). Gateway endpoints for S3 and DynamoDB. Left out: KMS, because DynamoDB calls KMS on the caller's behalf, so the container never calls it; STS, because AgentCore supplies the role credentials; Secrets Manager, because nothing reads the secret until Phase 5. Each interface endpoint costs about $7.30 per AZ per month, so each one left out saves about $15/month.
+- **No integration subnet or NAT gateway yet** (decided with the owner). Phase 5 adds them with the Salesforce sync.
+- **AZs are pinned by name through CDK context** (`-c azs=...`), because names map to different AZ IDs in each account. The RUNBOOK gives the command that finds the names for the supported IDs.
+- **Duplicate-check history moves to DynamoDB too** (decided with the owner). Otherwise every runtime session starts with empty history, and duplicates can never be confirmed in the cloud.
+
 ## 2026-11-22: Phase 2, langgraph 1.2.24 and mcp 2.3.0
 
 | Assumed | Reality in the installed version | Change |

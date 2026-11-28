@@ -12,10 +12,11 @@ from pydantic import BaseModel
 from triage.models import Transaction, ValidationError
 from triage.pipeline import TriagePipeline
 from triage.runner import make_runner
-from triage.store import Store
+from triage.store import make_persistence
 
 app = FastAPI(title="Fin-ops agentic triage", version="0.1.0")
-pipeline = TriagePipeline(store=Store(os.getenv("TRIAGE_DB", "triage.db")))
+_store, _history = make_persistence(os.getenv("TRIAGE_DB", "triage.db"))  # STORE=sqlite|dynamodb
+pipeline = TriagePipeline(store=_store, history=_history)
 _run = make_runner(pipeline)  # LangGraph unless ORCHESTRATOR=local
 
 

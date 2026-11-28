@@ -22,7 +22,7 @@ from mcp.types import ToolAnnotations
 from triage.models import Transaction, ValidationError
 from triage.pipeline import TriagePipeline
 from triage.runner import Runner, make_runner
-from triage.store import Store
+from triage.store import make_persistence
 
 # MCP clients start the server from their own working directory, so a relative path
 # would scatter databases around the filesystem. Default to the repo root.
@@ -31,7 +31,9 @@ MAX_ESCALATIONS = 100
 
 
 def build_server(pipeline: TriagePipeline | None = None, run: Runner | None = None) -> MCPServer:
-    pipeline = pipeline or TriagePipeline(store=Store(os.getenv("TRIAGE_DB", str(DEFAULT_DB))))
+    if pipeline is None:
+        store, history = make_persistence(os.getenv("TRIAGE_DB", str(DEFAULT_DB)))  # STORE=sqlite|dynamodb
+        pipeline = TriagePipeline(store=store, history=history)
     run = run or make_runner(pipeline)
     server = MCPServer(
         "fin-ops-triage",

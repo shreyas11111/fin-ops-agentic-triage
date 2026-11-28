@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -61,3 +62,19 @@ class Store:
         actions = self._db.execute("SELECT COUNT(*) FROM actions").fetchone()[0]
         esc = self._db.execute("SELECT COUNT(*) FROM escalations").fetchone()[0]
         return {"auto_resolved": actions, "escalated": esc}
+
+
+def make_persistence(sqlite_path: str) -> tuple[object, object]:
+    """(store, history) for every entry point, chosen once by STORE.
+
+    STORE=sqlite (default): the SQLite file at sqlite_path, with in-process history.
+    STORE=dynamodb: DynamoDB tables named by TRIAGE_*_TABLE. Imported here so the
+    stdlib core never needs boto3. An unknown value fails at startup, never silently.
+    """
+    kind = os.getenv("STORE", "sqlite").lower()
+    if kind == "sqlite":
+        return Store(sqlite_path), {}
+    if kind == "dynamodb":
+        from .store_dynamodb import DynamoHistory, DynamoStore
+        return DynamoStore.from_env(), DynamoHistory.from_env()
+    raise ValueError(f"unknown STORE: {kind!r} (use 'sqlite' or 'dynamodb')")

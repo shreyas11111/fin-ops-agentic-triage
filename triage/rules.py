@@ -25,13 +25,14 @@ def check(txn: Transaction, category: Category, history: dict[str, Transaction])
     """Return what the rules allow for this transaction, given the claimed category.
 
     `history` maps txn_id -> previously seen transactions, used for duplicate checks.
+    Only history.get() is used, so a dict and DynamoHistory both work.
     """
     findings: list[str] = []
     allowed = {Action.ESCALATE}
     passed = True
 
     if category == Category.DUPLICATE_DISBURSEMENT:
-        originals = [history[t] for t in txn.related_txn_ids if t in history]
+        originals = [o for o in (history.get(t) for t in txn.related_txn_ids) if o is not None]
         if txn.txn_type != "DISBURSEMENT":
             passed = False
             findings.append("claimed duplicate disbursement, but txn_type is not DISBURSEMENT")

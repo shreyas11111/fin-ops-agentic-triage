@@ -17,9 +17,11 @@ FINAL_STEPS = {"act": steps.act, "escalate": steps.escalate, "recommend": steps.
 
 class TriagePipeline:
     def __init__(self, provider: LLMProvider | None = None, store: Store | None = None,
-                 policy_dir: str | Path = POLICY_DIR):
+                 policy_dir: str | Path = POLICY_DIR, history=None):
         self.deps = steps.Deps(provider or make_provider(), PolicyRetriever(policy_dir), store or Store())
-        self.history: dict[str, Transaction] = {}
+        # Anything with .get(txn_id) and item assignment: a dict in-process, or
+        # DynamoHistory when the runtime has no memory between sessions.
+        self.history = {} if history is None else history
 
     def observe(self, txn: Transaction) -> None:
         """Record a transaction as history (used for duplicate checks)."""
