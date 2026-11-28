@@ -23,16 +23,88 @@ Input is rejected with a 422 when: `amount` (or `instructed_amount`, `settled_am
 | `BEDROCK_MODEL_ID_B` | none | Second model for `run_evals --compare` |
 | `AWS_REGION` | `us-east-1` | Bedrock region |
 | `ORCHESTRATOR` | `langgraph` | `langgraph` (production) or `local` (no optional packages). Applies to the API, AgentCore and MCP entry points |
-| `TRIAGE_DB` | `triage.db` | SQLite file for the API (relative to the working directory) and the MCP server (relative to the repo root) |
+| `TRIAGE_DB` | `triage.db` | SQLite file for the API (relative to the working directory) and the MCP server (relative to the repo root). The container sets `/home/appuser/triage.db` |
+| `STORE` | `sqlite` | `sqlite` (local) or `dynamodb` (set by the stack in AWS). Anything else fails at startup |
+| `TRIAGE_ACTIONS_TABLE`, `TRIAGE_ESCALATIONS_TABLE`, `TRIAGE_HISTORY_TABLE` | none | DynamoDB table names, required with `STORE=dynamodb`; the stack sets them |
 | `AUTO_LIMIT_USD` | `10000` | Nothing above this is ever auto-resolved |
 | `MIN_CONFIDENCE` | `0.80` | Classification confidence required to auto-resolve |
 | `AMOUNT_TOLERANCE_USD` | `1.00` | Settlement differences auto-adjusted at or below this |
 | `PRICE_INPUT_PER_1K`, `PRICE_OUTPUT_PER_1K` | unset | Token prices (USD per 1,000) for model A. `--compare` shows cost as "not set" without them; `Usage.est_cost_usd` treats unset as 0 |
 | `PRICE_INPUT_PER_1K_B`, `PRICE_OUTPUT_PER_1K_B` | unset | Token prices for model B |
 
-## Deploy to AgentCore Runtime
+## Deploy to AWS
 
-Use `app/agentcore_entry.py` as the entry point and follow the current AgentCore CLI documentation for packaging and deployment. Give the runtime role Bedrock model access only for the configured model.
+One CDK stack, `FinOpsTriage`, in us-east-1. Run every command from the repo root with the venv active.
+
+**Cost while deployed (us-east-1 list prices, check before deploying):**
+
+| Item | Approx. cost |
+| --- | --- |
+| 3 interface endpoints × 2 AZs | about $45/month |
+| Bedrock runtime endpoint (only with `-c model_id`) | about $15/month more |
+| KMS key + secret | about $1.40/month |
+| AgentCore Runtime, DynamoDB on demand, logs, Bedrock tokens | usage only |
+
+No NAT gateway, no load balancer, nothing idle except the endpoints.
+
+**1. Tools, once.** AWS CLI v2, Docker (the image is built for ARM64: native on Apple Silicon, needs buildx/QEMU on x86) and Node 18+. Then:
+
+```bash
+pip install -r requirements.txt -r infra/requirements.txt
+python -m unittest tests.test_infra -v       # synth + cdk-nag, no AWS needed
+aws sts get-caller-identity                  # confirms which account you're about to deploy to
+```
+
+**2. Choose the AZs.** AgentCore only accepts subnets in AZ IDs `use1-az1`, `use1-az2` and `use1-az4` (`use1-az6` needs platform V2). AZ names map to different IDs in each account, so look yours up and pick two:
+
+```bash
+aws ec2 describe-availability-zones --region us-east-1 --zone-ids use1-az1 use1-az2 use1-az4 --query "AvailabilityZones[].ZoneName" --output text
+```
+
+**3. Bootstrap, once per account and region.** This creates CDK's asset bucket and ECR repository:
+
+```bash
+npx aws-cdk@2.1149.0 bootstrap aws://<account-id>/us-east-1
+```
+
+**4. Deploy.** Leave out `model_id` to run the mock provider (no Bedrock cost or permission). The deploying principal needs `iam:CreateServiceLinkedRole`, because AgentCore creates `AWSServiceRoleForBedrockAgentCoreNetwork` for its network interfaces.
+
+```bash
+npx aws-cdk@2.1149.0 deploy -c azs=<az-a>,<az-b>
+npx aws-cdk@2.1149.0 deploy -c azs=<az-a>,<az-b> -c model_id=<Bedrock model or inference-profile ID>
+```
+
+The outputs give `RuntimeArn`, `InvokerRoleArn`, `SalesforceSecretArn` and the table names.
+
+**5. A signed request.** Called as the invoker role, which can do nothing but invoke this runtime:
+
+```bash
+python scripts/invoke_runtime.py --runtime-arn <RuntimeArn> --role-arn <InvokerRoleArn> --case r01
+python scripts/invoke_runtime.py --runtime-arn <RuntimeArn> --role-arn <InvokerRoleArn> --case r03
+aws dynamodb scan --table-name <EscalationsTable> --select COUNT
+```
+
+Expect `r01` → `AUTO_RESOLVE`, `executed: true` (`false` if you run it again, which proves idempotency). Expect `r03` → `ESCALATE`, with one item in the escalations table. Assuming the role needs `sts:AssumeRole` on it in your own IAM policy.
+
+**6. The Salesforce secret (optional before Phase 5).** It's created with a random placeholder. Set the real values by hand, never in code:
+
+```bash
+aws secretsmanager put-secret-value --secret-id <SalesforceSecretArn> --secret-string file://sf-credentials.json
+```
+
+**7. Destroy.** Pass the same context you deployed with:
+
+```bash
+npx aws-cdk@2.1149.0 destroy -c azs=<az-a>,<az-b>
+```
+
+What's left afterwards, on purpose or outside the stack's control:
+
+| Left behind | Why | Cost |
+| --- | --- | --- |
+| KMS key | Waits 7 days in pending deletion, the shortest window AWS allows | |
+| CDK bootstrap stack and its images | Shared by every CDK app in the account; remove with `aws cloudformation delete-stack --stack-name CDKToolkit` once the bucket and repository are empty | pennies |
+| Log groups under `/aws/bedrock-agentcore/runtimes/` | Created by the service, not the stack | pennies; delete by hand |
 
 ## When something goes wrong
 
@@ -49,7 +121,12 @@ Use `app/agentcore_entry.py` as the entry point and follow the current AgentCore
 | Service fails at startup with `install langgraph` | `ORCHESTRATOR=langgraph` (the default) without the package | `pip install -r requirements.txt`, or set `ORCHESTRATOR=local` deliberately. It never falls back on its own |
 | MCP server fails with `No module named 'mcp.server.fastmcp'` or `mcp.server.mcpserver` | mcp 1.x installed | `pip install 'mcp>=2.3,<3'` |
 | An MCP client "triaged" something but nothing changed | The tool defaults to a dry run (`mode: recommend`) | Working as designed. Pass `execute=true` to act |
-| Duplicate checks never confirm | History not loaded | Confirm originals are observed before duplicates arrive |
+| Duplicate checks never confirm | History not loaded | Confirm originals are observed before duplicates arrive. In AWS, check that `STORE=dynamodb` and that the original is in the history table (rows expire after 7 days) |
+| `cdk synth` fails with `ValidationFailed` and an `AwsSolutions-...` ID | cdk-nag found something new | Fix it. Only if it's genuinely needed, acknowledge that exact ID next to the resource with a reason |
+| Deploy fails creating the runtime, mentioning subnets or AZs | Subnets in an AZ ID AgentCore doesn't support | Redo step 2 and pass the right `-c azs=` |
+| Runtime fails to start, image pull or log errors | A missing endpoint or a non-ARM64 image | The stack builds `--platform linux/arm64`; check the ECR, S3 and Logs endpoints exist and the image built for arm64 |
+| `invoke_runtime.py` returns `AccessDeniedException` | Calling without the invoker role, or not allowed to assume it | Pass `--role-arn <InvokerRoleArn>` and allow `sts:AssumeRole` on it |
+| Startup fails: `STORE=dynamodb needs TRIAGE_..._TABLE` | Table env vars missing outside the stack | Set all three, or use `STORE=sqlite` |
 
 ## Changing behavior safely
 

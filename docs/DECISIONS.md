@@ -27,6 +27,21 @@ Consequences, and where this departs from the phase prompt:
 - **AZs are pinned by name through CDK context** (`-c azs=...`), because names map to different AZ IDs in each account. The RUNBOOK gives the command that finds the names for the supported IDs.
 - **Duplicate-check history moves to DynamoDB too** (decided with the owner). Otherwise every runtime session starts with empty history, and duplicates can never be confirmed in the cloud.
 
+### Where the installed versions differed from what was assumed
+
+aws-cdk-lib 2.278.0, cdk-nag 3.1.0, bedrock-agentcore 1.28.0, boto3/botocore 1.44.9.
+
+| Assumed | Reality | Change |
+| --- | --- | --- |
+| cdk-nag runs as an Aspect: `Aspects.of(app).add(AwsSolutionsChecks())`, suppressed with `NagSuppressions` | cdk-nag 3 is a CDK policy-validation plugin. The Aspect form fails synth with `aspect.visit is not a function`, and `NagSuppressions` no longer exists | `Validations.of(app).add_plugins(AwsSolutionsChecks(app))`. An unacknowledged finding raises `ValidationFailed` at synth, which is the CI gate |
+| `Validations.of(x).acknowledge(id=..., reason=...)`, as cdk-nag's README shows | aws-cdk-lib 2.278.0's signature is `acknowledge(*rules: Acknowledgment)`, and IDs take the form `AwsSolutions::AwsSolutions-IAM5[<finding>]` | Use `Acknowledgment(id=, reason=)`. Each wildcard finding is acknowledged by exact ID, so a new one still fails |
+| `python -m infra.app` writes to `cdk.out` | Without the CDK CLI, `App()` synthesizes to a temp directory unless `CDK_OUTDIR` is set | `cdk.json` sets the output for the CLI. Tests synthesize in memory |
+| `bedrock-agentcore` was installed with `requirements.txt` | It wasn't in `.venv`, so the AgentCore entry point had never been imported locally | Installed and pinned `>=1.28,<2` after checking `BedrockAgentCoreApp.run(port=8080)` and its `/ping` and `/invocations` routes |
+| The L2 `Runtime` might grant broad Bedrock access by default | Its generated role matches AWS's documented baseline (ECR, logs, X-Ray, metrics, workload identity) and has no Bedrock permission | Bedrock is added only with `-c model_id`, scoped to that model's ARNs. `tests/test_infra.py` asserts this |
+| `RuntimeAuthorizerConfiguration.using_iam()` writes an authorizer block | IAM is the runtime's default, so the template has no `AuthorizerConfiguration` at all | Kept the explicit call for readability; the test asserts no JWT authorizer is present |
+| DynamoDB request shapes from memory | Checked against botocore's API model: `status` is a reserved word, `ExclusiveStartKey` values are typed attribute maps | The contract test validates every fake-client request against botocore's model whenever botocore is installed |
+| The old Dockerfile ran | `/app` is owned by root and the process runs as `appuser`, so creating `triage.db` there would fail | `TRIAGE_DB=/home/appuser/triage.db`; a multi-stage Dockerfile with `agentcore` and `api` targets |
+
 ## 2026-11-22: Phase 2, langgraph 1.2.24 and mcp 2.3.0
 
 | Assumed | Reality in the installed version | Change |

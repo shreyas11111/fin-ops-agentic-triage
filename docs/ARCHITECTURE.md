@@ -21,6 +21,29 @@ The caller can ask for a **dry run** (`dry_run=True`, the MCP tool's default). T
 
 **Entry points:** the HTTP API (`app/api.py`), AgentCore Runtime (`app/agentcore_entry.py`) and the MCP server (`app/mcp_server.py`) are all thin. Each one validates input with `Transaction.from_dict` and calls the runner from `triage/runner.py`, which picks the orchestrator. None of them contains a decision.
 
+## Deployment on AWS (`infra/`)
+
+```mermaid
+flowchart LR
+    C[Caller with the invoker role] -- SigV4 InvokeAgentRuntime --> R
+    subgraph V[VPC: isolated subnets in 2 AZs, no internet gateway, no NAT]
+        R[AgentCore Runtime<br/>app/agentcore_entry.py, ARM64]
+        R --> GE[Gateway endpoints<br/>S3, DynamoDB]
+        R --> IE[Interface endpoints<br/>ECR api + dkr, Logs, Bedrock runtime*]
+    end
+    GE --> D[(DynamoDB: actions, escalations, history<br/>KMS customer-managed key, PITR)]
+    IE --> B[Amazon Bedrock*]
+    S[Secrets Manager: Salesforce credentials<br/>unread until Phase 5]
+```
+
+\* Only when a model is configured (`-c model_id`). Without one the runtime uses the mock provider and has no Bedrock permission at all.
+
+- **The route table is the network control.** The subnets have no route out, so the only reachable services are the ones with an endpoint. Security groups add nothing to that, which is why the runtime's egress rule is left at the default.
+- **IAM is the only way in.** The runtime has no JWT authorizer, so every call is SigV4-signed. The stack creates one invoker role that can call `InvokeAgentRuntime` on this runtime and nothing else.
+- **Least privilege you can read.** The runtime role gets exactly `PutItem`/`Scan` on actions, `PutItem`/`Query`/`Scan` on escalations, and `GetItem`/`PutItem` on history, plus the table key and the AgentCore baseline (ECR pull, logs, X-Ray, metrics in its own namespace). `tests/test_infra.py` asserts all of it.
+- **cdk-nag fails synth.** cdk-nag 3 runs as a CDK validation plugin. Each finding is acknowledged by its exact ID, next to the resource, with a reason, so a new wildcard fails CI instead of slipping in under a blanket suppression.
+- **Everything is removable.** Tables, the key and the secret use `RemovalPolicy.DESTROY`. A production stack would retain the tables and turn on deletion protection.
+
 ## Decisions and the alternatives considered
 
 | Decision | Alternatives | Why this one |
@@ -37,10 +60,16 @@ The caller can ask for a **dry run** (`dry_run=True`, the MCP tool's default). T
 | Our own throttle retry (exponential backoff, full jitter); SDK and botocore retries off | Strands' built-in `ModelRetryStrategy`; botocore's retry modes | Stacked retry layers multiply attempts (4 × 6 × 3 is plausible). One owner, in our code, is bounded, unit-tested and logs each throttle. Strands' default has no jitter and waits up to 240 s. |
 | One repair turn that shows the model its validation error | No repair; repeated retries until valid | Most invalid outputs are a fixable slip (a fence, an invented citation). One repair recovers those cheaply; a second failure means something is really wrong, and a human should look. |
 | Idempotency key per transaction and action | Relying on upstream deduplication | Retries happen at every layer, so safety has to be local. |
+| AgentCore Runtime in VPC mode | ECS Fargate behind a private load balancer | Supported in us-east-1 with no internet route. Invocation is IAM-authorized by the service, so there's no load balancer or idle task to pay for. Evidence in DECISIONS.md. |
+| IAM-authorized `InvokeAgentRuntime`, no API Gateway | API Gateway with IAM auth and a VPC link | AgentCore has no load balancer for a VPC link to target, and its invoke API is already IAM-only. A gateway would add a second auth layer and a second bill without narrowing who can reach the service. |
+| DynamoDB with a conditional put for idempotency | Read-then-write; a transaction | One atomic `attribute_not_exists` write means two concurrent retries can't both execute. |
+| Duplicate-check history in DynamoDB with a 7-day TTL | Keep it in memory | Each runtime session starts empty, so in-memory history would never confirm a duplicate in the cloud. TTL bounds the table for free. |
+| One stack | Separate network, data and service stacks | One deploy, one destroy, no cross-stack exports to untangle at teardown. Constructs keep the code split by concern. |
 
 ## What I'd change at scale
 
-- Persistent transaction history with an index on account, payee and amount for duplicate detection.
+- An index on account, payee and amount, so duplicates can be found even when nobody linked them (history today is looked up by ID).
+- A private ingress path (an AgentCore interface endpoint for callers inside a VPC), and retained tables with deletion protection.
 - A queue in front of the pipeline (for example SQS) with a dead-letter queue and replay.
 - Per-category automation switches, so a category can be turned off without a deploy.
 - Production sampling: a share of auto-resolved cases goes to human review each week, and confirmed misses are added to the golden set.

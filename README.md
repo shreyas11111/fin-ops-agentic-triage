@@ -34,6 +34,7 @@ The LLM works inside two steps: classifying the exception and drafting a resolut
 | Evals | `evals/`: a 31-case golden set with adversarial cases, layered metrics, and a CI gate where one unsafe auto-resolution fails the build |
 | Deployment under constraints | `app/`, `Dockerfile`, `docs/ARCHITECTURE.md`: FastAPI service, AgentCore Runtime entry point, and explicit limits on what can ever be automated |
 | Tools for other agents (MCP) | `app/mcp_server.py`: the pipeline as two MCP tools; recommend-only unless the caller asks to execute |
+| Infrastructure as code | `infra/`: AWS CDK stack with AgentCore Runtime in a VPC with no internet route, KMS-encrypted DynamoDB, least-privilege IAM, and cdk-nag failing synth on any unexplained finding |
 | Client handoff | `docs/RUNBOOK.md`, `docs/EVALS.md`, `docs/HANDOFF.md`: how to operate, change and extend it without the original author |
 
 ## Quickstart
@@ -101,6 +102,20 @@ Then ask, for example: "Triage this ACH return: txn_id T-1, account A-1, ACH_DEP
 
 Set `LLM_PROVIDER=bedrock` plus the Bedrock variables to use real models. The database defaults to `triage.db` in the repo root; override it with `TRIAGE_DB`.
 
+## Deploy to AWS
+
+`infra/` is one CDK stack in us-east-1: the service on Amazon Bedrock AgentCore Runtime in isolated subnets (no internet gateway, no NAT), reachable only by a SigV4-signed `InvokeAgentRuntime` call. The action log, the escalation queue and duplicate-check history live in DynamoDB. Without `-c model_id` it runs the mock provider, so you can check the whole path with no model cost.
+
+```bash
+pip install -r requirements.txt -r infra/requirements.txt
+python -m unittest tests.test_infra -v                     # synth + cdk-nag, offline
+npx aws-cdk@2.1149.0 deploy -c azs=<az-a>,<az-b>           # needs AWS credentials and Docker
+python scripts/invoke_runtime.py --runtime-arn <RuntimeArn> --role-arn <InvokerRoleArn> --case r01
+npx aws-cdk@2.1149.0 destroy -c azs=<az-a>,<az-b>
+```
+
+**It costs money while deployed:** about $45/month for three interface endpoints across two AZs, plus about $1.40/month for the KMS key and the secret, plus usage (AgentCore, DynamoDB on demand, logs). Passing a model adds a fourth endpoint (about $15/month) and Bedrock tokens. `cdk destroy` removes everything the stack created. [docs/RUNBOOK.md](docs/RUNBOOK.md#deploy-to-aws) has the full steps: choosing AZs, bootstrapping, setting the secret, and what's left after destroy.
+
 ## Current results
 
 Mock provider, measured with the commands above. The mock exercises the harness and every deterministic layer; it doesn't measure model quality. Run the Bedrock evals for that.
@@ -132,6 +147,6 @@ The key ones, with alternatives, are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE
 ## Known limitations and next steps
 
 - Policies are short, clean Markdown. Real procedures are long, messy PDFs; the next step is ingesting those and measuring retrieval quality separately.
-- The duplicate check uses in-memory history. Production needs a persistent, indexed transaction store.
-- The SQLite store is for demonstration. Production would use DynamoDB or Postgres.
+- Duplicate-check history is in DynamoDB when deployed (`STORE=dynamodb`) and in memory locally. It's looked up by the IDs the transaction lists; finding duplicates nobody linked would need an index on account, payee and amount.
+- Locally the store is SQLite; in AWS it's DynamoDB. Both pass the same contract tests (`tests/test_store_contract.py`).
 - Planned: an Agentforce version of the same pattern, with topics, Flow and Apex actions, and the policy gate as deterministic Agent Script logic.

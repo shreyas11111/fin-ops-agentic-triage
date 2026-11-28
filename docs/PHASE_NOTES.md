@@ -104,3 +104,42 @@
 **An MCP client is a model. How do you stop it acting on its own?** Three layers. The tool defaults to a dry run. Executing needs an explicit `execute=true` that shows up in the client's tool-call log. And even then the model only supplies the input: rules, allowed actions and the policy gate decide, exactly as for the HTTP API.
 
 **What did you have to change because of the SDK version?** mcp 2.0 renamed `FastMCP` to `MCPServer`. Code written from older tutorials fails on import. I verified the API against the installed source, pinned `mcp>=2.3,<3`, and version-gated the tests after the machine's mcp 1.x Python surfaced the problem.
+
+## Phase 3: infrastructure as code
+
+### What was built
+
+- **The decision first.** `docs/DECISIONS.md` records why the service runs on AgentCore Runtime in VPC mode rather than Fargate, with the AWS docs and installed-source evidence, before any stack code.
+- `infra/` (AWS CDK, Python): one stack, `FinOpsTriage`, in three constructs.
+  - `network.py`: a VPC across two pinned AZs with isolated subnets only (no internet gateway, no NAT). Gateway endpoints for S3 and DynamoDB. Interface endpoints for ECR api, ECR dkr and CloudWatch Logs, plus Bedrock runtime only when a model is configured. Flow logs of rejected traffic.
+  - `storage.py`: a customer-managed KMS key; actions, escalations (with a `by_status` index) and history (with a TTL) tables, on demand with point-in-time recovery; the Salesforce secret, created with a placeholder.
+  - `agent_runtime.py`: the ARM64 image built from the Dockerfile's `agentcore` target, running in the isolated subnets and invokable only through IAM. Exact DynamoDB actions per table. Bedrock only for the configured model. An invoker role that can do one thing.
+- `triage/store_dynamodb.py`: `DynamoStore` (a conditional put for idempotency) and `DynamoHistory`. `make_persistence()` picks SQLite or DynamoDB once from `STORE`, for every entry point.
+- `scripts/invoke_runtime.py`: one SigV4-signed `InvokeAgentRuntime` call, made as the invoker role.
+- Tests: `tests/test_store_contract.py` (the same contract run on SQLite and on a fake DynamoDB client, with requests validated against botocore's model) and `tests/test_infra.py` (synth with cdk-nag, plus assertions on network, encryption and IAM). CI gains an `infra-synth` job.
+
+### Key decisions and the alternatives rejected
+
+- **AgentCore over Fargate.** The entry point already existed, invocation is IAM-authorized by the service, and there's no load balancer or idle task. Fargate would have needed a private load balancer, autoscaling and a service to keep warm.
+- **No API Gateway, a deliberate departure from the phase prompt.** A VPC link needs a load balancer to target, and AgentCore doesn't have one. Its invoke API is already IAM-only, so a gateway would be a second auth layer and a second bill, and no fewer principals could reach the service.
+- **Only the endpoints the runtime calls.** KMS isn't needed because DynamoDB calls it for us, STS because AgentCore supplies the credentials, Secrets Manager because nothing reads the secret yet. Each endpoint left out saves about $15/month.
+- **NAT and the integration subnet deferred to Phase 5**, when something actually needs to leave the VPC.
+- **History moved to DynamoDB**, because otherwise a fresh runtime session could never confirm a duplicate.
+- **Acknowledge cdk-nag findings by exact ID, next to the resource.** The alternative, a stack-level `AwsSolutions-IAM5` suppression, would also hide the next wildcard someone adds.
+- **The mock provider when no model is passed.** You can deploy and prove the network, IAM and data path with zero model cost and zero Bedrock permission.
+
+### What to test by hand
+
+1. `python -m unittest discover -s tests -v`. In the venv with `infra/requirements.txt` installed, 68 tests run with none skipped. With the standard library alone, 16 skip.
+2. `python -m evals.run_evals`: the gate passes, unchanged.
+3. Break the gate: in `infra/agent_runtime.py`, change the escalations grant to `storage.escalations.grant_read_write_data(role)` and run `python -m unittest tests.test_infra`. The exact-actions test fails. Then delete one `Acknowledgment` and watch synth fail with `ValidationFailed`. Revert both.
+4. `npx aws-cdk@2.1149.0 synth -c azs=...` and read `cdk.out/FinOpsTriage.template.json`: no `InternetGateway`, no `NatGateway`, `NetworkMode: VPC`.
+5. With AWS (RUNBOOK, Deploy to AWS): deploy, run `invoke_runtime.py` for `r01` twice (`executed` true, then false) and for `r03` (one row in the escalations table), call it *without* `--role-arn` as a principal that has no invoke permission (expect `AccessDeniedException`), then destroy and check what's left.
+
+### Interview questions
+
+**"Nothing is public", but the AgentCore endpoint is on the internet. Isn't that a contradiction?** The workload has no route to the internet in either direction: no public subnets, no internet gateway, no NAT. Callers reach a regional AWS API, like DynamoDB's, that only accepts SigV4 requests from principals granted `InvokeAgentRuntime` on this runtime. If even that is too open, the next step is an AgentCore interface endpoint, so callers inside a VPC never leave it.
+
+**How do you keep idempotency once there are many containers?** The guarantee moved from a SQLite primary key to a DynamoDB conditional write, `attribute_not_exists(idempotency_key)`. The check and the write are one atomic operation, so two concurrent retries can't both execute. The same contract tests run against both stores.
+
+**Why did you acknowledge cdk-nag findings instead of fixing them?** Each acknowledged finding is either AWS's documented baseline for an AgentCore runtime (log-group prefixes, `ecr:GetAuthorizationToken`, X-Ray, which can't be scoped) or a CDK-standard KMS grant on a single key. Each is named by its exact ID with a reason, so a reviewer can challenge the reason, and any new wildcard still fails CI.
