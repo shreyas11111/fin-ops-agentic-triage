@@ -6,6 +6,22 @@ Routine exceptions (a retryable ACH return, a confirmed duplicate payment, a set
 
 > **About this project.** This is a from-scratch reference implementation, inspired by production agentic work I've done for financial-services clients. It runs entirely on synthetic data and synthetic policies, and contains no client code, data or documents.
 
+## Run the demo (one command, no cloud accounts)
+
+```bash
+python3.12 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+python scripts/demo.py
+```
+
+Then open the **dashboard** at `http://localhost:8000/dashboard` and the **Case console** at `http://localhost:8001/`. A synthetic day flows through triage:
+
+- Routine cases auto-resolve, and escalations sync to Salesforce Cases (a local mock org).
+- The executive and engineering dashboards fill, and alarms evaluate.
+- An analyst assistant explains any Case from its fields.
+- Release controls switch READ_ONLY → HUMAN_APPROVED → LIMITED_AUTO live.
+
+The model is the deterministic mock, so nothing needs AWS, Bedrock or a Salesforce org. [docs/DEMO.md](docs/DEMO.md) is the 15-minute script, with expected output.
+
 ## Architecture
 
 ```mermaid
@@ -18,12 +34,16 @@ flowchart LR
         S --> GT{Policy gate<br/>deterministic}
     end
     API --> I
-    GT -->|all checks pass| A[Idempotent action log]
-    GT -->|anything else| Q[Analyst queue<br/>reasoning + citations attached]
+    RC[Release controls<br/>READ_ONLY / HUMAN_APPROVED / LIMITED_AUTO] --> GT
+    GT -->|eligible, LIMITED_AUTO| A[Idempotent action log]
+    GT -->|eligible, HUMAN_APPROVED| AP[One-click approval] --> A
+    GT -->|anything else| Q[Analyst queue + outbox]
+    Q -->|upsert by Triage_Txn_Id__c| SF[Salesforce Case<br/>+ read-only analyst assistant]
+    G -. EMF metrics .-> O[Dashboards + alarms]
     E[Eval suite in CI] -. blocks regressions .-> G
 ```
 
-The LLM works inside two steps: classifying the exception and drafting a resolution. It never decides which step runs next, and it can only propose actions the rule engine has already allowed. The policy gate makes the final call in code.
+The LLM works inside two steps: classifying the exception and drafting a resolution. It never decides which step runs next, and it can only propose actions the rule engine has already allowed. The policy gate makes the final call in code, and the release stage can only take automation away.
 
 ## What this project demonstrates
 
@@ -35,6 +55,10 @@ The LLM works inside two steps: classifying the exception and drafting a resolut
 | Deployment under constraints | `app/`, `Dockerfile`, `docs/ARCHITECTURE.md`: FastAPI service, AgentCore Runtime entry point, and explicit limits on what can ever be automated |
 | Tools for other agents (MCP) | `app/mcp_server.py`: the pipeline as two MCP tools; recommend-only unless the caller asks to execute |
 | Infrastructure as code | `infra/`: AWS CDK stack with AgentCore Runtime in a VPC with no internet route, KMS-encrypted DynamoDB, least-privilege IAM, and cdk-nag failing synth on any unexplained finding |
+| Observability | `triage/telemetry.py`, `triage/observability.py`, `/dashboard`: CloudWatch embedded-metric-format lines, executive and engineering views, three alarms, and fault injection that proves bad model output escalates |
+| Salesforce integration | `triage/integrations/salesforce.py`: OAuth client credentials, Case upsert by external ID through a transactional outbox, retries with backoff; `salesforce/` holds the Case field metadata |
+| Analyst assistant (Agentforce pattern) | `triage/assistant.py`: one topic, one read-only action, answers only from the Case fields and cited policy, refuses to act |
+| Release controls | `triage/release.py`: READ_ONLY, HUMAN_APPROVED and LIMITED_AUTO plus a category allow list, switched live with no deploy; approvals execute exactly once |
 | Client handoff | `docs/RUNBOOK.md`, `docs/EVALS.md`, `docs/HANDOFF.md`: how to operate, change and extend it without the original author |
 
 ## Quickstart
@@ -126,7 +150,8 @@ Mock provider, measured with the commands above. The mock exercises the harness 
 | Route accuracy | 100% |
 | Category accuracy | 96.8% (one miss, which still escalated safely) |
 | Automated actions with a policy citation | 100% |
-| Throughput, synthetic day of 2,303 exceptions | about 10,000 per second, deterministic layers only |
+| Synthetic day (`load_test --n 2000`) | 2,000 exceptions triaged (plus 303 settled payments to the history feed): 584 auto-resolved, 1,416 escalated |
+| Throughput | about 20,000 per second in-process, deterministic layers only |
 
 **Bedrock results:** written by `python -m evals.run_evals --provider bedrock --compare`.
 
@@ -148,5 +173,8 @@ The key ones, with alternatives, are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE
 
 - Policies are short, clean Markdown. Real procedures are long, messy PDFs; the next step is ingesting those and measuring retrieval quality separately.
 - Duplicate-check history is in DynamoDB when deployed (`STORE=dynamodb`) and in memory locally. It's looked up by the IDs the transaction lists; finding duplicates nobody linked would need an index on account, payee and amount.
-- Locally the store is SQLite; in AWS it's DynamoDB. Both pass the same contract tests (`tests/test_store_contract.py`).
-- Planned: an Agentforce version of the same pattern, with topics, Flow and Apex actions, and the policy gate as deterministic Agent Script logic.
+- Locally the store is SQLite; in AWS it's DynamoDB. Both pass the same contract tests (`tests/test_store_contract.py`). The outbox, approvals and runtime settings exist only in the SQLite store so far; the service refuses to start with Salesforce sync or HUMAN_APPROVED on DynamoDB rather than silently misbehave.
+- The Salesforce side is proven against a mock org that answers like the documented REST API, not against a live org. `salesforce/README.md` lists the steps to connect a Developer Edition org.
+- The analyst assistant is a deterministic stand-in for an Agentforce agent. A real agent would phrase answers with a model, grounded on the same read-only Case action.
+- The release-control and approval endpoints have no authentication in the local demo. In production they belong to the operations lead's role only.
+- The kickoff review found two duplicate-check weaknesses still open: a disbursement listing its own ID as the original, and an original that was itself cancelled, are not excluded.

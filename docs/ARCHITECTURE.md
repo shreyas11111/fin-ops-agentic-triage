@@ -44,6 +44,26 @@ flowchart LR
 - **cdk-nag fails synth.** cdk-nag 3 runs as a CDK validation plugin. Each finding is acknowledged by its exact ID, next to the resource, with a reason, so a new wildcard fails CI instead of slipping in under a blanket suppression.
 - **Everything is removable.** Tables, the key and the secret use `RemovalPolicy.DESTROY`. A production stack would retain the tables and turn on deletion protection.
 
+## Observability, Salesforce, assistant and release controls (phases 4 to 7)
+
+```mermaid
+flowchart LR
+    T[Triage run] -->|one EMF line| M[(metrics.jsonl / CloudWatch)]
+    M --> D[Executive + engineering views<br/>alarms: invalid output, model errors, p95]
+    T -->|escalate| ST[(escalations + outbox<br/>one transaction)]
+    ST --> W[Sync worker] -->|token, then PATCH upsert<br/>by Triage_Txn_Id__c| SF[Salesforce Case]
+    SF --> AS[Analyst assistant<br/>reads Case only]
+    RC[(settings: release stage)] -->|read every run| G{Policy gate}
+    G -->|HUMAN_APPROVED| AP[(approvals)] -->|one click| X[execute_once]
+```
+
+- **Metrics are emitted once, in the runner.** Both orchestrators go through `make_runner(on_result=...)`, so a metric can't be recorded twice or skipped by one of them. Each line is CloudWatch embedded metric format: written to stdout in AWS it becomes metrics with no agent or API calls, and locally the same lines feed the dashboard.
+- **Invalid output and failed calls are counted apart.** Both escalate, but they need different fixes: prompt or model for one, quota or permissions for the other.
+- **The outbox decouples Salesforce from triage.** The escalation and its sync row commit together. Salesforce being slow or down never fails or slows a triage, and a crash between "saved" and "synced" leaves a PENDING row for the next pass.
+- **Upsert by external ID makes every retry safe.** A retried call, a replayed outbox row or a lost acknowledgement all land on the same Case. Permanent errors are dead-lettered for a person instead of retried forever. The sync never sends `Status`, so an analyst's progress survives re-syncs.
+- **The assistant can't act.** It receives a Case dict and returns text; it imports nothing that writes, and a test enforces that.
+- **The release stage only removes automation.** It's applied inside the policy gate after every other check. It's read on every transaction, so a change applies to the next one with no restart. A setting that can't be read is treated as READ_ONLY. READ_ONLY also blocks pending approvals, so it works as a kill switch.
+
 ## Decisions and the alternatives considered
 
 | Decision | Alternatives | Why this one |
@@ -65,6 +85,13 @@ flowchart LR
 | DynamoDB with a conditional put for idempotency | Read-then-write; a transaction | One atomic `attribute_not_exists` write means two concurrent retries can't both execute. |
 | Duplicate-check history in DynamoDB with a 7-day TTL | Keep it in memory | Each runtime session starts empty, so in-memory history would never confirm a duplicate in the cloud. TTL bounds the table for free. |
 | One stack | Separate network, data and service stacks | One deploy, one destroy, no cross-stack exports to untangle at teardown. Constructs keep the code split by concern. |
+| CloudWatch embedded metric format | `PutMetricData` calls; Prometheus | No API calls on the hot path and no agent: the log line *is* the metric. Locally the same lines feed the demo dashboard, so local and AWS behave alike. |
+| Alarms over the last 50 transactions | Fixed time windows | Demo traffic is bursty; a count window fires within seconds of a fault and clears once traffic is healthy again. CloudWatch alarms over time periods replace it in AWS. |
+| Transactional outbox for Salesforce | Calling Salesforce inside the triage request | A Salesforce outage would fail or slow triage, and a crash after the call could lose or duplicate the Case. |
+| Upsert by `Triage_Txn_Id__c` | Create, then remember the Case ID | Idempotent by construction: any retry, replay or lost acknowledgement updates the same Case. |
+| A mock org that answers like the documented API | A real Developer Edition org for the demo | The demo needs no account, credentials or network, and the mock rejects unknown fields like a real org. Its handler is the client's transport in tests, so tests and demo use one fake. |
+| Deterministic assistant over Case fields | A model-written answer | It can't hallucinate and it's testable. A real Agentforce agent would phrase the answer, grounded on the same read-only action. |
+| Release stage inside the policy gate | A separate switch in the API layer | Hard rule 2: the gate makes the final decision. Inside the gate, the stage runs after every check, so it can only take automation away. |
 
 ## What I'd change at scale
 

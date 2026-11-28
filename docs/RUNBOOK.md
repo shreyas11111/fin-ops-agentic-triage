@@ -5,12 +5,25 @@
 ```bash
 python -m unittest discover -s tests -v
 python -m evals.run_evals
-pip install -r requirements.txt && uvicorn app.api:app --reload
+pip install -r requirements.txt && uvicorn app.api:app --reload    # dashboard at /dashboard
+python scripts/demo.py                                             # the full local demo (docs/DEMO.md)
 ```
 
 MCP server: `python -m app.mcp_server` (stdio). Tools `triage_transaction` (dry run unless `execute=true`) and `list_escalations`. See the README for client setup.
 
-Endpoints: `GET /health`, `POST /v1/triage` with `{"transaction": {...}}`, `GET /v1/escalations`, `GET /v1/metrics`.
+Mock Salesforce org: `uvicorn app.mock_salesforce:build_app --factory --port 8001`. It serves the Case console at `/`.
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /health` | Provider, demo mode, current release stage |
+| `POST /v1/triage` | `{"transaction": {...}}`: triage one exception |
+| `POST /v1/history` | `{"transaction": {...}}`: record a settled payment for duplicate checks (never triaged) |
+| `GET /v1/escalations`, `GET /v1/metrics` | Open escalations (limit 1 to 500); store counts |
+| `GET /v1/observability`, `GET /dashboard` | Executive and engineering views and alarms as JSON; the dashboard page |
+| `GET /v1/salesforce/outbox`, `POST /v1/salesforce/sync`, `POST /v1/salesforce/requeue-failed` | Outbox counts and recent failures; sync now; retry dead letters |
+| `GET`/`PUT /v1/release-controls` | Current stage and category allow list; change them (applies to the next transaction) |
+| `GET /v1/approvals`, `POST /v1/approvals/{txn_id}`, `POST /v1/approvals/{txn_id}/reject` | Pending approvals; approve (executes once) or reject (to the analyst queue). Body `{"approver": "..."}` |
+| `GET`/`PUT /v1/demo/faults` | `DEMO_MODE=1` and the mock provider only: fault rate and simulated latency |
 
 Input is rejected with a 422 when: `amount` (or `instructed_amount`, `settled_amount`) is not a finite number, `created_at` is not ISO 8601 with a timezone offset (`2026-11-02T10:00:00Z`), or `related_txn_ids` is not a list. Timestamps are stored normalised to UTC.
 
@@ -26,6 +39,16 @@ Input is rejected with a 422 when: `amount` (or `instructed_amount`, `settled_am
 | `TRIAGE_DB` | `triage.db` | SQLite file for the API (relative to the working directory) and the MCP server (relative to the repo root). The container sets `/home/appuser/triage.db` |
 | `STORE` | `sqlite` | `sqlite` (local) or `dynamodb` (set by the stack in AWS). Anything else fails at startup |
 | `TRIAGE_ACTIONS_TABLE`, `TRIAGE_ESCALATIONS_TABLE`, `TRIAGE_HISTORY_TABLE` | none | DynamoDB table names, required with `STORE=dynamodb`; the stack sets them |
+| `METRICS_FILE` | `logs/metrics.jsonl` | Where the API appends EMF metric lines (the dashboard reads them back) |
+| `MINUTES_PER_MANUAL_CASE` | `12` | Assumption behind "analyst hours saved"; the dashboard labels it as one |
+| `ALARM_WINDOW`, `ALARM_INVALID_OUTPUT_RATE`, `ALARM_MODEL_ERROR_RATE`, `ALARM_P95_LATENCY_MS` | `50`, `0.05`, `0.05`, `1500` | Alarm window (transactions) and thresholds |
+| `SALESFORCE_SYNC` | off | `1` starts the outbox sync worker; needs the three `SF_*` variables and `STORE=sqlite` |
+| `SF_MY_DOMAIN_URL`, `SF_CLIENT_ID`, `SF_CLIENT_SECRET` | none | My Domain URL and the External Client App's consumer key and secret. Environment only, never in code |
+| `SALESFORCE_SYNC_INTERVAL_S` | `2` | Seconds between sync passes |
+| `RELEASE_STAGE` | `LIMITED_AUTO` | Starting stage until someone changes it at runtime (`READ_ONLY`, `HUMAN_APPROVED`, `LIMITED_AUTO`) |
+| `AUTO_CATEGORIES` | all | Comma-separated categories allowed to automate, for example `AMOUNT_MISMATCH,ACH_RETURN` |
+| `DEMO_MODE` | off | `1` enables the fault-injection endpoints |
+| `MOCK_FAULT_RATE`, `MOCK_LATENCY_MS` | `0`, `0` | Mock provider only: share of calls returning invalid output; simulated latency |
 | `AUTO_LIMIT_USD` | `10000` | Nothing above this is ever auto-resolved |
 | `MIN_CONFIDENCE` | `0.80` | Classification confidence required to auto-resolve |
 | `AMOUNT_TOLERANCE_USD` | `1.00` | Settlement differences auto-adjusted at or below this |
@@ -127,6 +150,13 @@ What's left afterwards, on purpose or outside the stack's control:
 | Runtime fails to start, image pull or log errors | A missing endpoint or a non-ARM64 image | The stack builds `--platform linux/arm64`; check the ECR, S3 and Logs endpoints exist and the image built for arm64 |
 | `invoke_runtime.py` returns `AccessDeniedException` | Calling without the invoker role, or not allowed to assume it | Pass `--role-arn <InvokerRoleArn>` and allow `sts:AssumeRole` on it |
 | Startup fails: `STORE=dynamodb needs TRIAGE_..._TABLE` | Table env vars missing outside the stack | Set all three, or use `STORE=sqlite` |
+| Alarm `invalid-output-rate` in ALARM | The model is returning output that fails validation (or demo faults are on) | Every one escalated, so nothing unsafe happened. Check `PUT /v1/demo/faults` is 0 in a demo; otherwise compare models with `--compare` and read `errors` |
+| Alarm `model-error-rate` in ALARM | Throttling, access denied or network to the model | Check `model_throttled` events and the model's quota or access |
+| Escalations jump to 100% after a change | Someone switched to READ_ONLY, or a category was unticked | `GET /v1/release-controls`; the `release_controls_changed` event in the log says who and when |
+| Outbox `PENDING` keeps growing | Salesforce unreachable or rejecting the token | `GET /v1/salesforce/outbox` → `recent_failures`; check the `SF_*` variables and the integration user |
+| Outbox rows `FAILED` | A permanent error, such as a bad field or permission, or retries exhausted | Fix the cause, then `POST /v1/salesforce/requeue-failed`. Re-syncing is safe: it upserts by transaction ID |
+| Startup fails: `Salesforce sync needs STORE=sqlite` or `HUMAN_APPROVED needs STORE=sqlite` | The DynamoDB store has no outbox or approvals table yet | Use SQLite for these features, or turn them off |
+| An approval returns 409 | The stage is READ_ONLY, which blocks approvals too | Switch to HUMAN_APPROVED or LIMITED_AUTO first |
 
 ## Changing behavior safely
 

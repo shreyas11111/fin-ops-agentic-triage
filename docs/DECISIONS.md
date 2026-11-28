@@ -2,6 +2,37 @@
 
 Where the code met a real SDK and reality differed from what was assumed, or where a choice needed recording. Newest first.
 
+## 2026-11-28: Phases 4 to 7 as a local demo (observability, Salesforce, assistant, release controls)
+
+**Scope decision, made with the owner:** these phases are built to run entirely on one laptop with synthetic data, no AWS account, no Bedrock and no Salesforce org, so the whole workflow can be demonstrated end to end. Real-system boundaries are kept honest: the metrics are real CloudWatch EMF, the Salesforce client speaks the documented REST API, and only the far side (CloudWatch, the org, the model) is simulated. Defaults agreed: include Phase 7's release stages; browser pages rather than a terminal demo; no Agentforce metadata (it can't be verified without an org); all phases in one session with a commit each.
+
+Evidence read on 2026-11-28:
+
+| Spec | What it says, as used | Source |
+| --- | --- | --- |
+| CloudWatch EMF | `_aws` with `Timestamp` in epoch milliseconds and `CloudWatchMetrics` directives (`Namespace`, `Dimensions` as an array of string arrays, `Metrics` of `Name`/`Unit`); metric and dimension values are top-level members; up to 100 metrics per event and 30 keys per dimension set; an empty dimension set is allowed | [EMF specification](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format_Specification.html) |
+| Salesforce client credentials | `POST {My Domain}/services/oauth2/token` with `grant_type=client_credentials`, `client_id`, `client_secret`. `login.salesforce.com` and `test.salesforce.com` aren't supported for this flow. Response: `access_token`, `instance_url`, `id`, `token_type`, `scope`, `issued_at`, `signature`. No refresh token | [Client Credentials Flow](https://help.salesforce.com/s/articleView?id=xcloud.remoteaccess_oauth_client_credentials_flow.htm&type=5) |
+| Salesforce upsert by external ID | `PATCH .../sobjects/{Object}/{ExtIdField}/{value}`: 201 with `"created": true` on insert; 200 with `"created": false` on update (API 46.0+; 204 with no body in 45.0 and earlier); 300 when the value matches several records. Examples use v68.0 | [Upsert a Record Using an External ID](https://developer.salesforce.com/docs/atlas.en-us.api_rest.meta/api_rest/dome_upsert.htm) |
+| Salesforce errors | Body is a JSON array of `{message, errorCode, fields}`. 401: session or OAuth token expired or invalid. 403 `REQUEST_LIMIT_EXCEEDED`: API limits. 503: unavailable | [Status Codes and Error Responses](https://developer.salesforce.com/docs/atlas.en-us.api_rest.meta/api_rest/errorcodes.htm) |
+| Metadata CustomField | `externalId`, `unique`, `caseSensitive`, `length`, `type` (`Text`, `LongTextArea`), `visibleLines` | [CustomField](https://developer.salesforce.com/docs/atlas.en-us.api_meta.meta/api_meta/customfield.htm) |
+
+The Salesforce pages refused automated fetches (HTTP 403), so they were read in a browser.
+
+| Assumed | Reality | Change |
+| --- | --- | --- |
+| A cached Salesforce token should be refreshed before `expires_in` | The client-credentials response has no `expires_in` and no refresh token | Cache until a call returns 401, get a new token once, then fail if it's still 401 |
+| Sending `Status` on every upsert is harmless | An upsert updates every field it sends, so it would reset an analyst's "Working" to "New" on each re-sync | Never send `Status` (the org default applies on create); a test asserts it |
+| `Origin` could be set to "Triage Agent" | Origin is a picklist whose values vary by org, and an unknown value can be rejected | Not sent |
+| A FastAPI app built inside a factory works with `from __future__ import annotations` | With string annotations, request models defined inside `build_app()` can't be resolved, and FastAPI silently treats the body as a query parameter (422) | Removed the future import from `app/mock_salesforce.py`; a test calls every body-taking endpoint |
+| Importing `app.api` is side-effect free | It built the app at import time, creating `triage.db` and a metrics file wherever it was imported, tests included | `app` is now built on first attribute access (module `__getattr__`), which `uvicorn app.api:app` still triggers |
+| The original of a duplicate pair is an exception to triage | It's a settled payment; triaging it produced an UNKNOWN escalation and a Case for every pair | Added `POST /v1/history`, the payment-history feed; the generator marks originals `feed=history` |
+| The mock's citations were harmless | It cited the top two sections, so an automated settlement adjustment also cited "Outside tolerance", the section that forbids it; UNKNOWN escalations cited an unrelated ACH section | The mock cites only the best-matching section, and nothing for UNKNOWN. Checking a citation's relevance in the gate remains a known gap |
+
+Other decisions:
+- **The outbox, approvals and runtime settings live only in the SQLite store for now.** The service refuses to start with Salesforce sync or HUMAN_APPROVED on DynamoDB rather than run without them. Adding them to DynamoDB is a later step (a status index for the outbox, a conditional update for approvals).
+- **The demo's fault injection exists only with `DEMO_MODE=1` and the mock provider.** A real model can never be told to misbehave through the API.
+- **Release-control and approval endpoints have no authentication locally.** Every change emits `release_controls_changed` with who made it; in AWS the invoke path is IAM-only and these belong to the operations lead's role.
+
 ## 2026-11-28: Phase 3, where the workflow runs: AgentCore Runtime in a private VPC
 
 **Decision: AgentCore Runtime in VPC mode, in us-east-1. Not ECS Fargate.** Recorded before any stack code was written, as the phase asks.

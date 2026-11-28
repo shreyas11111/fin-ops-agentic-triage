@@ -143,3 +143,130 @@
 **How do you keep idempotency once there are many containers?** The guarantee moved from a SQLite primary key to a DynamoDB conditional write, `attribute_not_exists(idempotency_key)`. The check and the write are one atomic operation, so two concurrent retries can't both execute. The same contract tests run against both stores.
 
 **Why did you acknowledge cdk-nag findings instead of fixing them?** Each acknowledged finding is either AWS's documented baseline for an AgentCore runtime (log-group prefixes, `ecr:GetAuthorizationToken`, X-Ray, which can't be scoped) or a CDK-standard KMS grant on a single key. Each is named by its exact ID with a reason, so a reviewer can challenge the reason, and any new wildcard still fails CI.
+
+## Phases 4 to 7: the local end-to-end demo
+
+Built as a demo that runs on one laptop with synthetic data: no AWS account, no Bedrock, no Salesforce org (decided with the owner, recorded in DECISIONS.md). `python scripts/demo.py` runs all of it; `docs/DEMO.md` is the script.
+
+## Phase 4: observability
+
+### What was built
+
+- `triage/telemetry.py`: one CloudWatch embedded-metric-format line per triage: route, category, latency per step, invalid model outputs, model errors, tokens, estimated cost, release stage. Logging is now configured, so the JSON events reach stderr. Before this they were silently dropped.
+- `triage/runner.py`: `make_runner(on_result=...)` records metrics in exactly one place for both orchestrators.
+- `triage/steps.py`: model-step errors are labelled `invalid output` (parsing or validation) or `model error` (the call failed), so they can be counted apart.
+- `triage/observability.py`: reads the EMF lines back into an executive view (volume, automation rate, escalations by reason, Cases synced, analyst hours saved, labelled as an assumption) and an engineering view (p50/p95 overall and per step, invalid-output and error rates, tokens, cost). Three alarms with CloudWatch's states, over the last 50 transactions.
+- `triage/llm.py`: the mock model takes `fault_rate` and `latency_ms`, set from the environment or live from the dashboard when `DEMO_MODE=1`.
+- `/dashboard`: a self-contained page with no CDN, so it works offline. `evals/load_test.py --endpoint` sends rate-limited traffic to a running service.
+
+### Key decisions and the alternatives rejected
+
+- **EMF over `PutMetricData`.** No API call on the hot path, no agent; locally the same lines feed the dashboard.
+- **Count invalid outputs and failed calls apart.** Both escalate, but one points at the prompt or model, the other at quota or permissions.
+- **A transaction-count alarm window, not a time window.** Demo traffic is bursty; this fires within seconds and clears when traffic is healthy. In AWS, CloudWatch alarms on time periods replace it.
+- **Fault injection only in demo mode and only on the mock.** It's how you prove "bad output escalates" live, and it can never touch a real model.
+
+### What to test by hand
+
+1. `python scripts/demo.py`, open `/dashboard`: KPIs fill, alarms show OK.
+2. Fault rate 50%, Apply, `python -m evals.load_test --n 60 --endpoint http://127.0.0.1:8000`: `invalid-output-rate` goes to ALARM and the automation rate drops. Then check no faulty case auto-resolved: in `logs/demo/metrics.jsonl`, no line has both `AutoResolved: 1` and `InvalidModelOutputs > 0`.
+3. Fault rate 0%, send traffic again: the alarm clears.
+
+### Interview questions
+
+**Why EMF instead of calling CloudWatch?** The metric rides in the log line, so there's no extra API call, no added latency and no SDK in the hot path, and local and AWS behave the same.
+
+**Your mock has zero tokens and microsecond latency. What do the dashboards prove?** That the instrumentation is right: every route, error type and step is measured and alarms evaluate. The simulated latency and faults exercise the alarms; real numbers come from running the same code with `LLM_PROVIDER=bedrock`.
+
+**What happens to automation when the model degrades?** It goes down, not up. Every invalid output escalates, the alarm fires, and the dashboard shows the automation rate dropping while nothing unsafe executes.
+
+## Phase 5: Salesforce integration
+
+### What was built
+
+- `triage/integrations/salesforce.py`, the one module that writes to Salesforce:
+  - OAuth client credentials to the My Domain token endpoint, with the token cached until a 401;
+  - Case upsert by the `Triage_Txn_Id__c` external ID;
+  - full-jitter backoff on 5xx and network errors, with permanent 4xx errors raised without retry;
+  - a read by external ID for the assistant.
+- `triage/store.py`: a transactional outbox. The escalation and its sync row commit together. `sync_outbox` marks rows SYNCED, or after five tries FAILED as a dead letter. Re-escalation re-queues and keeps the Case.
+- `app/mock_salesforce.py`: a stand-in org that answers like the documented API (token, upsert 201/200, GET by external ID, the error array, unknown-field rejection). Its `handle()` is the client's transport in tests. It also serves a Case console with failure injection.
+- `salesforce/`: source-format metadata for six Case fields and setup steps for a real org.
+
+### Key decisions and the alternatives rejected
+
+- **Outbox, not a call inside the triage request.** A Salesforce outage never fails or slows triage, and a crash between "saved" and "synced" is recovered by the next pass.
+- **Upsert by external ID, not create-then-store-the-ID.** Retries, replays and a lost acknowledgement all land on the same Case.
+- **Don't send `Status` or `Origin`.** Status would undo analyst work on each re-sync; Origin's picklist varies by org.
+- **One fake for tests and demo.** The mock's handler plugs into the client as its transport, so the code path the tests prove is the one the demo shows.
+
+### What to test by hand
+
+1. In the demo, the Case count equals the escalation count (`/v1/salesforce/outbox` and the console header).
+2. Click **Fail next 3 calls** and **Expire tokens**, send 20 transactions: the counters show `503: 3` and `401: 1`, and still one Case per escalation. `grep salesforce_ logs/demo/service.log` shows the refresh and the retries.
+3. Set a Case to Working, re-trigger its sync (`POST /v1/salesforce/sync` after a re-escalation): Status stays Working.
+
+### Interview questions
+
+**How do you guarantee exactly one Case?** I don't rely on exactly-once delivery; I make delivery idempotent. The upsert key is the transaction ID, so any number of deliveries converge on one Case. The test for the phase's definition of done retries three times, and another simulates Salesforce succeeding after we crashed.
+
+**Why not retry forever?** A permanent error (a bad field, a permission) won't fix itself. Those are parked as FAILED with the error text, shown on the outbox endpoint, and requeued by a person after the fix.
+
+**What's different with a real org?** Only configuration: the My Domain URL and an External Client App's credentials in the environment (or Secrets Manager), the fields deployed, and field-level security for the integration user. The client code doesn't change.
+
+## Phase 6: analyst assistant (the Agentforce pattern)
+
+### What was built
+
+- `triage/assistant.py`: one topic ("explain this escalation") and one read-only action ("read the Case"). It answers why the Case escalated, what the rules found, which policy applies, what to do next and whether anything executed, using only the Case's triage fields and the text of the cited policy sections. It refuses requests to act.
+- The assistant panel in the Case console, with the five demo questions.
+- `tests/test_assistant.py`: the five utterances with expected answers, refusal, scope, unknown citations, and an import check that the module can't reach anything that writes.
+
+### Key decisions and the alternatives rejected
+
+- **Deterministic and grounded, not model-written.** It can't hallucinate and it's testable. A real Agentforce agent would phrase the answer with a model; the action would still return only these fields.
+- **No Agentforce metadata in the repo.** Topic and action definitions can't be verified without an org, and hard rule 8 forbids guessing at an API's shape.
+- **Commands are refused by phrasing.** "Was anything executed?" is a question; "execute the retry" is a request. The first test run caught exactly that.
+
+### What to test by hand
+
+1. In the Case console, click each suggested question; the answers match the table in DEMO.md.
+2. Type "Approve the retry": refused. Type "What's the weather?": a scope reminder.
+
+### Interview questions
+
+**How do you stop an assistant from taking actions?** By construction, not by prompt: it receives a dict and returns text, and it imports nothing that can write. A test parses its imports to keep it that way.
+
+**How is it grounded?** Every sentence comes from a Case field or a cited policy section, and citations it can't find in the policy set are dropped rather than repeated.
+
+**What would change on Agentforce?** The topic and a read-only Flow or Apex action would return these same fields, and the model would write the sentence. The grounding and the no-action rule stay the same.
+
+## Phase 7: release controls
+
+### What was built
+
+- `triage/release.py`: READ_ONLY, HUMAN_APPROVED and LIMITED_AUTO plus a per-category allow list. They're stored in the SQLite settings table and read on every transaction, so a change needs no restart and survives one. Approve and reject run with atomic "decide once" semantics.
+- `triage/policy_gate.py`: the stage is applied last, after every other check, so it can only remove automation. HUMAN_APPROVED yields a new `PENDING_APPROVAL` route, and a new `await_approval` step exists in both orchestrators.
+- `triage/steps.py`: controls that can't be read are treated as READ_ONLY. Escalations now carry the proposed action, so READ_ONLY cases show the analyst what would have run.
+- Dashboard: a stage switch, category checkboxes, and the approvals queue with Approve and Reject.
+
+### Key decisions and the alternatives rejected
+
+- **Inside the gate, not in the API layer.** Hard rule 2: the gate makes the final decision, and placing the stage after every check makes "only removes automation" structural.
+- **READ_ONLY also blocks pending approvals.** It's the kill switch; leaving approvals open would leave a way to execute.
+- **Approval executes through the same `execute_once`.** A double click, two approvers or a retried request execute once.
+- **Rejection goes to the analyst queue**, so it reaches Salesforce like any escalation.
+
+### What to test by hand
+
+1. Dashboard → READ_ONLY → send traffic: automation 0%, reasons read "READ_ONLY: recommended …, nothing executed".
+2. HUMAN_APPROVED → send traffic: the approvals list fills; Approve one (it executes once; click again via `curl -X POST .../v1/approvals/<id> -d '{"approver":"x"}'` and see `executed: false`); Reject one (it becomes a Case).
+3. Untick ACH_RETURN: ACH returns stop automating while settlements continue.
+
+### Interview questions
+
+**How would a client turn automation on?** READ_ONLY first, to compare recommendations with what analysts do. Then HUMAN_APPROVED, so analysts approve with one click. Then LIMITED_AUTO, one category at a time, with the eval gate and the dashboards watching each step.
+
+**Can a stage change make something unsafe automate?** No. The stage is evaluated only after the case has passed every rule, citation and limit check, and every branch it adds removes automation.
+
+**What if the settings store is corrupted?** The gate treats unreadable controls as READ_ONLY, records an error, and escalates. Fail toward a human.
