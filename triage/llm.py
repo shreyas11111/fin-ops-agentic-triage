@@ -90,11 +90,16 @@ class MockProvider:
             return {"action": "SCHEDULE_ACH_RETRY", "rationale": "x", "citations": ["made-up#policy"]}, Usage()
         auto = AUTO_ACTION_FOR.get(category)
         if auto is not None and auto.value in allowed:
-            cited = [c.chunk_id for c in chunks[:2]]
+            # Only the best-matching section: the second hit is often the one that forbids the
+            # action (for example "Outside tolerance"), and citing it would undercut the decision.
+            cited = [c.chunk_id for c in chunks[:1]]
             return {"action": auto.value, "rationale": f"Rules permit {auto.value}; policy supports it.",
                     "citations": cited}, Usage()
+        # With no category there's no relevant policy, and an escalation needs no citation;
+        # citing whatever the generic query retrieved would mislead the analyst.
+        cited = [] if category == Category.UNKNOWN else [c.chunk_id for c in chunks[:1]]
         return {"action": "ESCALATE", "rationale": "No permitted automated action; route to an analyst.",
-                "citations": [c.chunk_id for c in chunks[:1]]}, Usage()
+                "citations": cited}, Usage()
 
 
 class StrandsBedrockProvider:

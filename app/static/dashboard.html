@@ -42,6 +42,7 @@
   .alarm.ALARM { animation: pulse 1.2s ease-in-out infinite; }
   @keyframes pulse { 50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--bad) 30%, transparent); } }
   .row { display: grid; grid-template-columns: minmax(120px, 1.4fr) 2fr auto; gap: 10px; align-items: center; margin: 6px 0; }
+  .row > span:first-child { overflow-wrap: anywhere; font-size: 13px; }
   .bar { height: 10px; background: var(--track); border-radius: 5px; overflow: hidden; }
   .bar > span { display: block; height: 100%; background: var(--accent); }
   .bar.auto > span { background: var(--ok); }
@@ -212,10 +213,15 @@ async function loadControls() {
     ${c.auto_categories === null || c.auto_categories.includes(cat) ? "checked" : ""}><span>${cat}</span></label>`).join("");
 }
 
+let approvalsKey = null;
 async function loadApprovals() {
   const r = await fetch("/v1/approvals");
   if (!r.ok) return;
   const d = await r.json();
+  // Re-render only when the queue changes, so buttons don't move under the cursor.
+  const key = d.pending.map((a) => a.txn_id).join(",");
+  if (key === approvalsKey) return;
+  approvalsKey = key;
   $("appr-count").textContent = d.pending.length ? `(${d.pending.length})` : "";
   if (!d.pending.length) {
     $("approvals").innerHTML = '<div class="empty">Nothing waiting. Switch to HUMAN_APPROVED to route eligible cases here.</div>';

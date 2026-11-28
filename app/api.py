@@ -125,6 +125,17 @@ def build_app(pipeline: TriagePipeline | None = None, *, metrics_path: str | Non
             raise HTTPException(status_code=422, detail=str(exc))
         return run(txn).to_dict()
 
+    @app.post("/v1/history", status_code=202)
+    def record_history(req: TriageRequest):
+        """The payment-history feed: settled transactions that duplicate checks look up.
+        Validated like any input, recorded, never triaged and never acted on."""
+        try:
+            txn = Transaction.from_dict(req.transaction)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        pipeline.observe(txn)
+        return {"recorded": txn.txn_id}
+
     @app.get("/v1/escalations")
     def escalations(limit: int = 100):
         if not 1 <= limit <= 500:  # SQLite treats a negative LIMIT as "no limit"

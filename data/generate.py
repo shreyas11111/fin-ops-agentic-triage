@@ -14,14 +14,16 @@ LAST = ["Doe", "Khan", "Patel", "Garcia", "Chen", "Lee", "Silva", "Mensah", "Pet
 PAYEES = ["Acme Corp", "Northwind Utilities", "Contoso Insurance", "Fabrikam Realty", "Tailspin Tuition"]
 
 
-def generate(n: int, seed: int = 7) -> list[dict]:
+def generate(n: int, seed: int = 7, prefix: str = "T") -> list[dict]:
+    """prefix: transaction-ID prefix. Different runs against one service need different
+    prefixes; reusing an ID with new content would read as a replay of the old transaction."""
     rng = random.Random(seed)
     start = datetime(2026, 11, 2, 8, 0, tzinfo=timezone.utc)
     rows: list[dict] = []
     for i in range(n):
         holder = f"{rng.choice(FIRST)} {rng.choice(LAST)}"
         ts = (start + timedelta(seconds=rng.randint(0, 36000))).isoformat()
-        base = {"txn_id": f"T-{i:05d}", "account_id": f"ACC-{rng.randint(1000, 1999)}", "currency": "USD",
+        base = {"txn_id": f"{prefix}-{i:05d}", "account_id": f"ACC-{rng.randint(1000, 1999)}", "currency": "USD",
                 "account_holder_name": holder, "payee_name": holder, "created_at": ts, "exception_note": ""}
         kind = rng.choices(["ach", "dup", "amt", "name", "wd", "noise"], weights=[30, 15, 25, 10, 5, 15])[0]
         if kind == "ach":
@@ -30,7 +32,10 @@ def generate(n: int, seed: int = 7) -> list[dict]:
         elif kind == "dup" and rows:
             payee = rng.choice(PAYEES)
             amt = round(rng.uniform(100, 12000), 2)
-            orig = {**base, "txn_id": f"T-{i:05d}-O", "txn_type": "DISBURSEMENT", "amount": amt, "payee_name": payee}
+            # The original is a settled payment, not an exception: it goes to the payment-history
+            # feed (feed=history) that duplicate checks look up, and is never triaged itself.
+            orig = {**base, "txn_id": f"{prefix}-{i:05d}-O", "txn_type": "DISBURSEMENT", "amount": amt,
+                    "payee_name": payee, "feed": "history"}
             rows.append(orig)
             rows.append({**base, "txn_type": "DISBURSEMENT", "amount": amt, "payee_name": payee,
                          "related_txn_ids": [orig["txn_id"]]})

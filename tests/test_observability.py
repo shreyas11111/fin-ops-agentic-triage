@@ -190,6 +190,14 @@ class ApiObservabilityTests(unittest.TestCase):
         # Outside demo mode the route doesn't exist at all.
         self.assertEqual(self.client(demo_mode=False).put("/v1/demo/faults", json={"fault_rate": 1.0}).status_code, 404)
 
+    def test_history_feed_confirms_a_later_duplicate_and_is_not_triaged(self):
+        c = self.client()
+        disb = {**TXN, "txn_type": "DISBURSEMENT", "amount": 2000, "payee_name": "Acme Corp", "ach_return_code": None}
+        self.assertEqual(c.post("/v1/history", json={"transaction": {**disb, "txn_id": "D-1"}}).status_code, 202)
+        dup = c.post("/v1/triage", json={"transaction": {**disb, "txn_id": "D-2", "related_txn_ids": ["D-1"]}}).json()
+        self.assertEqual(dup["final_action"], "CANCEL_DUPLICATE")
+        self.assertEqual(c.get("/v1/observability").json()["executive"]["transactions"], 1)  # D-1 wasn't triaged
+
     def test_escalation_limit_is_bounded(self):
         self.assertEqual(self.client().get("/v1/escalations", params={"limit": -1}).status_code, 422)
 
