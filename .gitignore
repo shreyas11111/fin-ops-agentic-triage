@@ -7,3 +7,5 @@ evals/results/
 .venv/
 .DS_Store
 cdk.out/
+logs/
+*.db

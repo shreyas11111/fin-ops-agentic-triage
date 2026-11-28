@@ -25,6 +25,14 @@ CATEGORY_QUERY = {
 }
 
 
+def _kind(exc: Exception) -> str:
+    """Label a model-step failure for metrics: bad output (parsing or validation, which
+    raise ValueError, KeyError or TypeError) versus the call itself failing (throttling,
+    access denied, network). Both escalate; they're counted apart because they have
+    different fixes (prompt or model versus quota or permissions)."""
+    return "invalid output" if isinstance(exc, (ValueError, KeyError, TypeError)) else "model error"
+
+
 @dataclass
 class Deps:
     provider: LLMProvider
@@ -42,7 +50,7 @@ def intake(state: dict, deps: Deps) -> dict:
         # its retries, access denied, network) fails toward a human, never toward automation.
         except Exception as exc:  # noqa: BLE001
             classification = Classification(Category.UNKNOWN, 0.0, "intake output invalid")
-            usage, errors = Usage(), [f"intake: {exc}"]
+            usage, errors = Usage(), [f"intake: {_kind(exc)}: {exc}"]
         else:
             errors = []
         t["category"] = classification.category.value
@@ -85,7 +93,7 @@ def resolve(state: dict, deps: Deps) -> dict:
         # its retries, access denied, network) fails toward a human, never toward automation.
         except Exception as exc:  # noqa: BLE001
             proposal = Proposal(Action.ESCALATE, "resolution output invalid", ())
-            usage, errors = Usage(), [f"resolve: {exc}"]
+            usage, errors = Usage(), [f"resolve: {_kind(exc)}: {exc}"]
         else:
             errors = []
         t["action"] = proposal.action.value

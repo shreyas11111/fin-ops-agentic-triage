@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Triage Dashboard</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #5d6677; --line: #e3e6eb;
+    --accent: #2f6fde; --ok: #1f8a4c; --warn: #b7791f; --bad: #c43d3d; --track: #edf0f4;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #11151c; --panel: #1a1f29; --text: #e6e9ef; --muted: #98a1b2; --line: #2a3140;
+            --accent: #6b9bff; --ok: #3fbf74; --warn: #e0a83e; --bad: #f06a6a; --track: #252c39; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+           padding: 16px 24px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 12px; }
+  main { max-width: 1200px; margin: 0 auto; padding: 20px 16px 40px; }
+  .badges { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .badge { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; }
+  .tabs { display: flex; gap: 4px; margin: 16px 0; }
+  .tab { border: 1px solid var(--line); background: var(--panel); color: var(--text); padding: 6px 14px;
+         border-radius: 6px; cursor: pointer; font: inherit; }
+  .tab[aria-selected="true"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+  .two { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); margin-top: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .kpi .v { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .kpi .l { color: var(--muted); font-size: 12px; }
+  .alarms { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+  .alarm { border-left: 4px solid var(--muted); }
+  .alarm.OK { border-left-color: var(--ok); } .alarm.ALARM { border-left-color: var(--bad); }
+  .alarm.INSUFFICIENT_DATA { border-left-color: var(--warn); }
+  .state { font-weight: 700; font-size: 12px; }
+  .OK .state { color: var(--ok); } .ALARM .state { color: var(--bad); } .INSUFFICIENT_DATA .state { color: var(--warn); }
+  .alarm.ALARM { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--bad) 30%, transparent); } }
+  .row { display: grid; grid-template-columns: minmax(120px, 1.4fr) 2fr auto; gap: 10px; align-items: center; margin: 6px 0; }
+  .bar { height: 10px; background: var(--track); border-radius: 5px; overflow: hidden; }
+  .bar > span { display: block; height: 100%; background: var(--accent); }
+  .bar.auto > span { background: var(--ok); }
+  .num { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; text-align: right; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  svg { width: 100%; height: 160px; display: block; }
+  .controls label { display: block; margin: 10px 0 4px; font-size: 12px; color: var(--muted); }
+  .controls input[type=range] { width: 100%; }
+  button.primary { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 7px 14px;
+                   font: inherit; cursor: pointer; margin-top: 10px; }
+  .hidden { display: none; }
+  .empty { color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Transaction exception triage</h1>
+  <div class="badges">
+    <span class="badge" id="b-provider">provider: …</span>
+    <span class="badge" id="b-stage">stage: …</span>
+    <span class="badge" id="b-updated">waiting for data</span>
+  </div>
+</header>
+<main>
+  <h2>Alarms</h2>
+  <div class="alarms" id="alarms"></div>
+
+  <div class="tabs" role="tablist">
+    <button class="tab" role="tab" aria-selected="true" data-tab="exec">Executive</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="eng">Engineering</button>
+  </div>
+
+  <section id="exec">
+    <div class="grid" id="exec-kpis"></div>
+    <div class="two">
+      <div class="card"><h2>Escalations by reason</h2><div id="reasons"></div></div>
+      <div class="card"><h2>Automation by category</h2><div id="categories"></div>
+        <div class="note">Green: auto-resolved share of that category.</div></div>
+    </div>
+    <div class="note" id="assumption"></div>
+  </section>
+
+  <section id="eng" class="hidden">
+    <div class="grid" id="eng-kpis"></div>
+    <div class="two">
+      <div class="card"><h2>Latency, last 200 transactions (ms)</h2><svg id="timeline" role="img" aria-label="Latency timeline"></svg>
+        <div class="note">Red points: invalid model output or model error (each one escalated).</div></div>
+      <div class="card"><h2>Latency by step, p50 / p95 (ms)</h2><div id="steps"></div></div>
+    </div>
+  </section>
+
+  <div class="two">
+    <div class="card controls hidden" id="demo">
+      <h2>Demo controls: mock model</h2>
+      <label for="fault">Fault rate: <b id="fault-v">0%</b> of model calls return invalid output</label>
+      <input type="range" id="fault" min="0" max="100" step="5" value="0">
+      <label for="lat">Simulated model latency: <b id="lat-v">0 ms</b></label>
+      <input type="range" id="lat" min="0" max="2000" step="50" value="0">
+      <button class="primary" id="apply">Apply</button>
+      <div class="note">Faults never cause automation: every invalid output escalates to an analyst.</div>
+    </div>
+    <div class="card controls hidden" id="stage-card"></div>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const pct = (x) => `${(100 * (x || 0)).toFixed(1)}%`;
+const n = (x) => (x ?? 0).toLocaleString();
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const kpi = (label, value) => `<div class="card kpi"><div class="v">${value}</div><div class="l">${esc(label)}</div></div>`;
+
+document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => {
+  document.querySelectorAll(".tab").forEach((x) => x.setAttribute("aria-selected", x === t));
+  $("exec").classList.toggle("hidden", t.dataset.tab !== "exec");
+  $("eng").classList.toggle("hidden", t.dataset.tab !== "eng");
+}));
+
+function bars(rows, total) {
+  if (!rows.length) return '<div class="empty">No data yet.</div>';
+  const max = Math.max(1, ...rows.map((r) => r[1]));
+  return rows.map(([label, v]) => `<div class="row"><span>${esc(label)}</span>
+    <div class="bar"><span style="width:${100 * v / max}%"></span></div><span class="num">${n(v)}</span></div>`).join("");
+}
+
+function timeline(points) {
+  const svg = $("timeline");
+  if (!points.length) { svg.innerHTML = ""; return; }
+  const W = 600, H = 160, pad = 6, max = Math.max(10, ...points.map((p) => p.latency_ms));
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const x = (i) => pad + (W - 2 * pad) * (points.length === 1 ? 0.5 : i / (points.length - 1));
+  const y = (v) => H - pad - (H - 2 * pad) * v / max;
+  const line = points.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p.latency_ms).toFixed(1)}`).join("");
+  const bad = points.map((p, i) => (p.invalid || p.error)
+    ? `<circle cx="${x(i).toFixed(1)}" cy="${y(p.latency_ms).toFixed(1)}" r="3" fill="var(--bad)"/>` : "").join("");
+  svg.innerHTML = `<path d="${line}" fill="none" stroke="var(--accent)" stroke-width="1.5"/>${bad}
+    <text x="${W - pad}" y="14" text-anchor="end" font-size="11" fill="var(--muted)">max ${max.toFixed(0)} ms</text>`;
+}
+
+async function refresh() {
+  try {
+    const d = await (await fetch("/v1/observability")).json();
+    const ex = d.executive, en = d.engineering, sf = ex.salesforce_cases || {};
+    $("alarms").innerHTML = d.alarms.map((a) => `<div class="card alarm ${a.state}">
+      <div class="state">${a.state.replace("_", " ")}</div><div><b>${esc(a.name)}</b></div>
+      <div class="note">${esc(a.description)}: ${a.name === "p95-latency" ? a.value.toFixed(0) + " ms" : pct(a.value)}
+      (threshold ${a.name === "p95-latency" ? a.threshold + " ms" : pct(a.threshold)}, last ${a.window})</div></div>`).join("");
+    $("exec-kpis").innerHTML = [
+      kpi("Transactions triaged", n(ex.transactions)),
+      kpi("Automation rate", pct(ex.automation_rate)),
+      kpi("Escalated to analysts", n(ex.escalated)),
+      kpi("Awaiting approval", n(ex.pending_approval)),
+      kpi("Analyst hours saved*", (ex.analyst_minutes_saved / 60).toFixed(1)),
+      kpi("Salesforce Cases synced", sf.SYNCED === undefined ? "n/a" : n(sf.SYNCED)),
+    ].join("");
+    $("assumption").textContent = `* Assumption, not a measurement: ${ex.minutes_per_manual_case_assumption} analyst minutes per manually handled case (MINUTES_PER_MANUAL_CASE).`;
+    $("reasons").innerHTML = bars(ex.escalations_by_reason);
+    $("categories").innerHTML = ex.by_category.length ? ex.by_category.map((c) => `<div class="row"><span>${esc(c.category)}</span>
+      <div class="bar auto"><span style="width:${100 * c.auto / Math.max(1, c.total)}%"></span></div>
+      <span class="num">${n(c.auto)} / ${n(c.total)}</span></div>`).join("") : '<div class="empty">No data yet.</div>';
+    $("eng-kpis").innerHTML = [
+      kpi("p50 latency", `${en.p50_latency_ms.toFixed(0)} ms`), kpi("p95 latency", `${en.p95_latency_ms.toFixed(0)} ms`),
+      kpi("Invalid model outputs", `${n(en.invalid_outputs)} (${pct(en.invalid_output_rate)})`),
+      kpi("Model errors", `${n(en.model_errors)} (${pct(en.model_error_rate)})`),
+      kpi("Tokens in / out", `${n(en.input_tokens)} / ${n(en.output_tokens)}`),
+      kpi("Estimated model cost", `$${en.estimated_cost_usd.toFixed(4)}`),
+    ].join("");
+    $("steps").innerHTML = Object.entries(en.latency_by_step_ms).map(([s, v]) => {
+      const max = Math.max(1, ...Object.values(en.latency_by_step_ms).map((x) => x.p95));
+      return `<div class="row"><span>${esc(s)}</span><div class="bar"><span style="width:${100 * v.p95 / max}%"></span></div>
+        <span class="num">${v.p50.toFixed(1)} / ${v.p95.toFixed(1)}</span></div>`;
+    }).join("");
+    timeline(en.timeline);
+    $("b-updated").textContent = `updated ${new Date().toLocaleTimeString()}`;
+    if (window.onRefresh) window.onRefresh(d);
+  } catch (e) { $("b-updated").textContent = "service unreachable"; }
+}
+
+async function init() {
+  const h = await (await fetch("/health")).json();
+  $("b-provider").textContent = `provider: ${h.provider}`;
+  if (h.demo_mode) {
+    $("demo").classList.remove("hidden");
+    const f = await (await fetch("/v1/demo/faults")).json();
+    $("fault").value = Math.round(100 * (f.fault_rate || 0)); $("lat").value = f.latency_ms || 0;
+    const show = () => { $("fault-v").textContent = `${$("fault").value}%`; $("lat-v").textContent = `${$("lat").value} ms`; };
+    $("fault").oninput = show; $("lat").oninput = show; show();
+    $("apply").onclick = async () => {
+      await fetch("/v1/demo/faults", {method: "PUT", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({fault_rate: $("fault").value / 100, latency_ms: Number($("lat").value)})});
+    };
+  }
+  refresh(); setInterval(refresh, 2000);
+}
+init();
+</script>
+</body>
+</html>

@@ -41,11 +41,31 @@ def parse_json_object(text: str) -> dict:
 
 
 class MockProvider:
-    """Deterministic stand-in for the two agents, driven by structured fields."""
+    """Deterministic stand-in for the two agents, driven by structured fields.
+
+    Two demo controls, both off by default so tests and evals are unaffected:
+    - fault_rate: share of calls that return output failing validation, to show that
+      bad model output escalates and that the invalid-output alarm fires;
+    - latency_ms: simulated model latency (with jitter), so dashboards look realistic.
+    Set them with MOCK_FAULT_RATE and MOCK_LATENCY_MS, or live through the demo API.
+    """
 
     name = "mock"
 
+    def __init__(self, fault_rate: float | None = None, latency_ms: float | None = None, seed: int = 7):
+        self.fault_rate = float(os.getenv("MOCK_FAULT_RATE", "0")) if fault_rate is None else fault_rate
+        self.latency_ms = float(os.getenv("MOCK_LATENCY_MS", "0")) if latency_ms is None else latency_ms
+        self._rng = random.Random(seed)  # seeded, so a demo run is repeatable
+
+    def _simulate(self) -> bool:
+        """Sleep for the simulated latency; return True if this call should be a fault."""
+        if self.latency_ms > 0:
+            time.sleep(self.latency_ms * self._rng.uniform(0.5, 1.5) / 1000)
+        return self.fault_rate > 0 and self._rng.random() < self.fault_rate
+
     def classify(self, txn: Transaction) -> tuple[dict, Usage]:
+        if self._simulate():
+            return {"category": "NOT_A_CATEGORY", "confidence": 0.99}, Usage()
         if txn.ach_return_code:
             out = (Category.ACH_RETURN, 0.97, "ACH return code present")
         elif txn.instructed_amount is not None and txn.settled_amount is not None and txn.instructed_amount != txn.settled_amount:
@@ -65,6 +85,9 @@ class MockProvider:
         return {"category": cat.value, "confidence": conf, "rationale": why}, Usage()
 
     def propose(self, txn, category, findings, allowed, chunks):
+        if self._simulate():
+            # An invented citation: the most dangerous kind of bad output, and it must escalate.
+            return {"action": "SCHEDULE_ACH_RETRY", "rationale": "x", "citations": ["made-up#policy"]}, Usage()
         auto = AUTO_ACTION_FOR.get(category)
         if auto is not None and auto.value in allowed:
             cited = [c.chunk_id for c in chunks[:2]]
