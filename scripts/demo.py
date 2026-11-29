@@ -47,6 +47,14 @@ def wait_healthy(url: str, seconds: float = 30.0) -> bool:
     return False
 
 
+def missing_packages(orchestrator: str) -> list[str]:
+    # Checked up front because a missing package otherwise surfaces only as a
+    # health-check timeout and a traceback in service.log.
+    import importlib.util
+    needed = ["fastapi", "uvicorn"] + (["langgraph"] if orchestrator == "langgraph" else [])
+    return [name for name in needed if importlib.util.find_spec(name) is None]
+
+
 def main() -> int:
     sys.stdout.reconfigure(line_buffering=True)  # progress shows up even when piped to a file
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -66,6 +74,17 @@ def main() -> int:
         if args.clean:
             print(f"removed {DATA}")
             return 0
+    missing = missing_packages(args.orchestrator)
+    if missing:
+        venv = ROOT / ".venv" / "bin" / "python"
+        print(f"{sys.executable} is missing: {', '.join(missing)}")
+        if venv.exists():
+            print(f"use the project venv:  {venv.relative_to(ROOT)} scripts/demo.py")
+        else:
+            print("install them:  pip install -r requirements.txt")
+        if missing == ["langgraph"]:
+            print("or skip LangGraph:  python scripts/demo.py --orchestrator local")
+        return 2
     DATA.mkdir(parents=True, exist_ok=True)
     for port in (args.api_port, args.sf_port):
         if not port_free(port):
